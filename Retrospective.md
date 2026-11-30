@@ -391,3 +391,19 @@ This file serves as the project's long-term memory for mistakes, lessons learned
     3.  Created `ErrorBoundary.tsx` styled to CleanOCR's dark cyber theme, with technical detail toggles and 1-click "Reload Application" / "Clear Cache & Reload" recovery buttons, wrapping `<App />` in `main.tsx`.
     4.  Added regression test in `App.test.tsx` and unit tests in `ErrorBoundary.test.tsx` (19/19 vitest tests passing).
 *   **Rule Added:** (@Des / @Eng) All React root mounts MUST be wrapped in a top-level `<ErrorBoundary>` offering 1-click recovery ("Clear Cache & Reload"). Never perform string operations (`.slice()`, `.trim()`, etc.) directly on properties from storage or external APIs without defensive fallbacks.
+
+### 2026-11-30 - @QA Session Retrospective: Phases 27–32 (Live Broadsheet Slicing, Auditability & HITL Gates)
+*   **What went well:**
+    1. Audited and committed the offline broadsheet modules (`broadsheet_seam_workflow.py`, `broadsheet_crops.py`, `broadsheet_tile_join.py`, `broadsheet_repair.py`, `broadsheet_repair_export.py`) and live pipeline hardening (`PDFRenderCoverageError`, `expected_images`, `finish_reason` guard).
+    2. Proved empirically on Nauvoo Neighbor 3/4 seam (`gemini-3.1-flash-lite`) that native column crops eliminate whole-page column-bleed (`"at Oberlin..."`) and hallucinations (`"Mahomet's"`) while cutting per-request latency from 40.4s to ~1.5s.
+    3. Built Native 1:1 pan/zoom/`Fit`/`1:1` + `Slices` overlay, `assess_scan_quality` warnings, `PassageReviewPanel.tsx`, `Edit Page` mode, and post-`stream_timeout` auto-polling; published `v0.9.0-beta.1`.
+*   **What went wrong / needed correction during live UI audit:**
+    1. **Skipped HITL Plan Gate on Phases 30–31:** Jumped from planning summary straight to implementation without waiting for explicit design sign-off.
+    2. **Misleading `Passage Audit` Seam Cards:** `job_audit.py` fell back to `text[:300]` for every `join_warning`, showing identical page-1 header text on every card instead of the actual tile seam tail/head (fixed in `c64314f`).
+    3. **Straight-Cut Regression in `broadsheet_live.py`:** Used single vertical `x` cuts instead of porting the proven offline skew consensus (`verify_herald_deskew.py`), band gutter tracking (`refine_reference_geometry.py`), and ink-clearance audit (`verify_herald_gutters.py`) from `~/hermes-first-task/`.
+    4. **Timeout UX:** `App.tsx` stopped at `"Live view expired"` on `stream_timeout` instead of automatically polling `/status/{job_id}` (fixed in `c64314f`).
+*   **Rules Added:** (@PM / @Arch / @Eng / @QA)
+    1. Always pause after `@PM`/`@Arch` design for explicit HITL sign-off before writing code.
+    2. Never display a page prefix (`text[:300]`) as seam evidence; store and display actual boundary excerpts.
+    3. Separate pre-OCR **Layout Review** (skew, gutter clearance, slice geometry) from post-OCR **Passage Audit** (transcription & tile seams).
+    4. Reuse proven offline geometry/deskew diagnostics (`~/hermes-first-task/`) rather than simplifying to straight vertical cuts.
