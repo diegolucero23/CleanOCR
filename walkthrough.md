@@ -627,4 +627,22 @@ C:/Python314/python.exe -m pytest -q tests/test_broadsheet_seam_workflow.py -> 4
 C:/Python314/python.exe -m pytest -q tests/                                  -> 253 passed, 57 warnings, 19 subtests passed in 15.36s
 ```
 
+---
+
+## Phase 29: Live Pre-Downscale Broadsheet & 3+ Column Escalation (2026-11-30)
+
+Integrated native-resolution pre-downscale column slicing and 3+ column escalation into the live OCR pipeline using strict TDD (`@PM` -> `@Arch` -> `@Eng` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Column-Aware Routing & 3-Col Gap** | Extended `LAYOUT_PROMPT` (`app/core/prompts.py`) and `detect_layout_info` (`app/services/google_vision.py`) with `column_count`; restricted `add_padding` to `column_count == 2`; added `should_escalate_to_column_crops` in `app/services/broadsheet_live.py`. | `tests/test_broadsheet_live.py::test_escalation_policy_closes_three_column_gap` |
+| **Pre-Downscale Native Slicing & Tiling** | `slice_native_columns` detects gutters on a lightweight preview and crops the native-resolution image *before* downscaling, tiling tall columns with overlap and joining with `broadsheet_tile_join.join_tiles`. | `tests/test_broadsheet_live.py::test_detect_column_slices_preserves_native_resolution_before_downscale`, `test_ocr_processor_escalates_native_image_before_normalizing` |
+| **3-Column Truncation Fallback** | `process_single_image` (`app/services/ocr_processor.py`) automatically escalates a compact 3-column page to native column crops if the whole-page pass fails with `MAX_TOKENS` / `finish_reason`. | `tests/test_broadsheet_live.py::test_three_column_whole_page_truncation_falls_back_to_native_crops` |
+
+### Verification Outputs (Phase 29)
+```text
+C:/Python314/python.exe -m pytest -q tests/test_broadsheet_live.py -> 4 passed
+C:/Python314/python.exe -m pytest -q tests/                        -> 257 passed, 57 warnings, 19 subtests passed
+```
+
 

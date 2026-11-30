@@ -97,14 +97,38 @@ def process_single_image(args):
 
             opened_img = PIL.Image.open(img_path)
             normalized_img = normalize_broadsheet_image(opened_img)
-
-            response_text = provider.generate_content(
-                contents=[prompts.OCR_PROMPT, normalized_img],
-                config=types.GenerateContentConfig(
-                        temperature=0.1,
-                        response_mime_type="application/json"
-                )
+            gen_config = types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
             )
+
+            from app.services.broadsheet_live import (
+                run_broadsheet_column_ocr,
+                should_escalate_to_column_crops,
+            )
+
+            detect_fn = getattr(provider, "detect_layout_info", None)
+            raw_layout = detect_fn(normalized_img) if callable(detect_fn) else None
+            layout_info = (
+                raw_layout
+                if isinstance(raw_layout, dict)
+                else {"layout_type": "single-column", "column_count": 1}
+            )
+            if should_escalate_to_column_crops(layout_info, opened_img.size):
+                response_text = run_broadsheet_column_ocr(provider, opened_img, layout_info, gen_config)
+            else:
+                try:
+                    response_text = provider.generate_content(
+                        contents=[prompts.OCR_PROMPT, normalized_img],
+                        config=gen_config,
+                    )
+                except RuntimeError as trunc_err:
+                    if layout_info.get("column_count") == 3 and (
+                        "MAX_TOKENS" in str(trunc_err) or "finish_reason" in str(trunc_err)
+                    ):
+                        response_text = run_broadsheet_column_ocr(provider, opened_img, layout_info, gen_config)
+                    else:
+                        raise
 
             # Save Output Atomically (validates non-null JSON before writing)
             write_atomic_json(json_path, response_text)

@@ -300,3 +300,29 @@ flowchart TD
 4. **Export (`export_manifest.json` + native PNGs):**
    *   Requires valid `approval.json` matching both `source_sha256` and `proposal_sha256`.
    *   Writes lossless native-resolution PNGs per region with `255` outside the kept mask, verifies bit-exact pixel round-trip and shared-strip equality, and records `status: "approved_for_ocr"`.
+
+---
+
+## Phase 29: Live Pipeline Pre-Downscale Broadsheet & 3+ Column Escalation (@PM / @Arch)
+
+### Problem Statement (@PM)
+1. `app/core/prompts.py` (`LAYOUT_PROMPT`) only returns binary `"single-column" | "multi-column"`, leaving 3-column pages in a gap and causing `GoogleVisionProvider.generate_content` to run `add_padding(width // 2)` on 3–6 column pages (cutting straight through middle columns).
+2. `app/services/ocr_processor.py` calls `normalize_broadsheet_image(opened_img)` *before* layout routing, destroying native typography on large broadsheets before slicing.
+
+### Routing & Pre-Downscale Slicing Architecture (@Arch)
+1. **Column-Aware Layout Detection (`app/core/prompts.py`, `app/services/google_vision.py`):**
+   *   Extend `LAYOUT_PROMPT` to return `{"layout_type": "single-column" | "multi-column" | "mixed", "column_count": int}`.
+   *   Add `detect_layout_info(image) -> dict` (keeping `detect_layout_type(image) -> str` backwards-compatible).
+   *   Only apply `add_padding` when `column_count == 2` (never on 3+ columns).
+2. **Pre-Downscale Routing (`app/services/broadsheet_live.py`, `app/services/ocr_processor.py`):**
+   *   **Routine Whole-Page:** `column_count <= 2`, or `column_count == 3` when native `max(w, h) <= 4096` and `w * h <= 36M`.
+   *   **Escalation Path:** `column_count >= 4`, `layout_type == "mixed"`, or `column_count == 3` when oversized (`> 4096px` or `> 36M` pixels), or as an automatic fallback if a `column_count == 3` whole-page call fails with `MAX_TOKENS` truncation.
+   *   **Slicing Order:** Detect column gutters on a lightweight grayscale preview, map cut x-coordinates back to **native resolution**, slice `opened_img` *before* any downscaling (with small overlap margin), and tile tall columns vertically (`max_height=4096, overlap=160`) rather than downscaling.
+   - **Assembly:** OCR each native crop/tile via `provider.generate_content`, join vertical tiles conservatively (`broadsheet_tile_join.join_tiles`, falling back to newline join if needed without dropping text), and emit standard CleanOCR JSON (`metadata`, `is_blank`, `layout_type`, `markdown_content`).
+
+### Target Files
+*   `app/core/prompts.py` (update `LAYOUT_PROMPT`)
+*   `app/services/google_vision.py` (`detect_layout_info`, guard `add_padding` to 2-column only)
+*   `app/services/broadsheet_live.py` (gutter detection, pre-downscale native slicing/tiling, escalation decision, assembly)
+*   `app/services/ocr_processor.py` (wire native `opened_img` through escalation check before `normalize_broadsheet_image`)
+*   `tests/test_broadsheet_live.py` (strict TDD suite)

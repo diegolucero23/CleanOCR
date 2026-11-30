@@ -35,9 +35,10 @@ Return strictly this JSON structure:
 
 LAYOUT_PROMPT = """
 Analyze this document image.
-Determine if the layout is primarily a single column of text or multi-column (such as newspapers or double-column pages).
+Determine if the layout is primarily a single column of text, multi-column (such as newspapers or double-column pages), or mixed, and count the main body text columns.
 Return strictly this JSON structure:
 {
-    "layout_type": "single-column" | "multi-column"
+    "layout_type": "single-column" | "multi-column" | "mixed",
+    "column_count": 1
 }
-"""
+"""
