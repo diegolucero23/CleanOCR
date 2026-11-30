@@ -290,3 +290,69 @@ export const cancelJob = async (
     const response = await API.post(`/jobs/${jobId}/cancel`, { reason });
     return response.data;
 };
+
+export interface PageAuditEntry {
+    page: number;
+    strategy: string;
+    column_count: number;
+    crop_count: number;
+    layout_type: string;
+    truncation_fallback: boolean;
+    is_blank: boolean;
+    word_count: number;
+    quality_warning?: string | null;
+}
+
+export interface JobAuditResponse {
+    job_id: string;
+    pages: PageAuditEntry[];
+}
+
+export interface ReviewProposal {
+    id: string;
+    page: number;
+    title: string;
+    source_text: string;
+    candidate?: string | null;
+    reason: string;
+    image_url: string;
+}
+
+export interface JobReviewResponse {
+    job_id: string;
+    review_sha256: string;
+    proposals: ReviewProposal[];
+    saved_decisions?: {
+        decisions?: Record<string, string>;
+        alternatives?: Record<string, string[]>;
+        annotations?: Record<string, { preferred?: string; reasoning?: string; evidence?: string }>;
+        selections?: Record<string, { original: string; replacement: string }>;
+    } | null;
+}
+
+export const getPageImageUrl = (jobId: string, pageNum: number): string =>
+    `/api/jobs/${jobId}/pages/${pageNum}/image`;
+
+export const fetchJobAudit = async (jobId: string): Promise<JobAuditResponse> => {
+    const response = await API.get<JobAuditResponse>(`/jobs/${jobId}/audit`);
+    return response.data;
+};
+
+export const fetchJobReview = async (jobId: string): Promise<JobReviewResponse> => {
+    const response = await API.get<JobReviewResponse>(`/jobs/${jobId}/review`);
+    return response.data;
+};
+
+export const submitReviewDecisions = async (
+    jobId: string,
+    payload: {
+        review_sha256: string;
+        decisions: Record<string, string>;
+        alternatives?: Record<string, string[]>;
+        annotations?: Record<string, { preferred?: string; reasoning?: string; evidence?: string }>;
+        selections?: Record<string, { original: string; replacement: string }>;
+    }
+): Promise<{ status: string; job_id: string; decision_count: number; reviewed_markdown: string }> => {
+    const response = await API.post(`/jobs/${jobId}/review/decisions`, payload);
+    return response.data;
+};

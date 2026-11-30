@@ -133,6 +133,8 @@ def run_broadsheet_column_ocr(
     opened_img: Image.Image,
     layout_info: dict[str, Any],
     config: Any,
+    *,
+    truncation_fallback: bool = False,
 ) -> str:
     """Slice native image into columns/tiles, OCR each, and assemble into standard CleanOCR JSON."""
     cols = max(2, int(layout_info.get("column_count", 4) or 4))
@@ -193,6 +195,13 @@ def run_broadsheet_column_ocr(
             "layout_type": str(layout_info.get("layout_type", "multi-column")),
             "column_count": cols,
             "broadsheet_escalation": True,
+            "transcription_audit": {
+                "strategy": "native_column_crops",
+                "column_count": cols,
+                "crop_count": len(crops),
+                "layout_type": str(layout_info.get("layout_type", "multi-column")),
+                "truncation_fallback": truncation_fallback,
+            },
             "markdown_content": "\n\n".join(column_texts),
         }
     )

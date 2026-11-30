@@ -645,4 +645,24 @@ C:/Python314/python.exe -m pytest -q tests/test_broadsheet_live.py -> 4 passed
 C:/Python314/python.exe -m pytest -q tests/                        -> 257 passed, 57 warnings, 19 subtests passed
 ```
 
+---
+
+## Phases 30 & 31: Researcher Auditability, Native Scan Viewer & HITL Passage Review (2026-11-30)
+
+Delivered researcher-grade scan inspection, per-page transcription strategy auditing, and in-app human-in-the-loop (HITL) uncertain-passage review (`@PM` -> `@Arch` -> `@Eng` -> `@Des` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Native 1:1 Scan & Full-Res Tab** | Added `GET /jobs/{job_id}/pages/{page_num}/image` (`app/api/server.py`, `app/services/job_audit.py`) and **PDF / Native 1:1 / Full-Res** controls in `DiffViewer.tsx`. | `tests/test_researcher_audit_and_review.py::test_get_native_page_image_and_audit_trail` |
+| **Transcription Strategy Audit** | Recorded `transcription_audit` (`strategy`, `column_count`, `crop_count`, `truncation_fallback`) and exposed `GET /jobs/{job_id}/audit` + compact audit badge in `DiffViewer.tsx`. | `tests/test_researcher_audit_and_review.py::test_get_native_page_image_and_audit_trail` |
+| **HITL Passage Review UI & Export** | Added `GET /jobs/{job_id}/review`, `POST /jobs/{job_id}/review/decisions`, and `PassageReviewPanel.tsx` supporting `accept`, `reject`, `defer`, `mark_ambiguous`, and `replace_selection` with SHA-256 verification. | `tests/test_researcher_audit_and_review.py::test_hitl_review_extracts_uncertain_passages_and_saves_decisions`, `test_review_decisions_rejects_stale_review_sha` |
+
+### Verification Outputs (Phases 30 & 31)
+```text
+C:/Python314/python.exe -m pytest -q tests/             -> 260 passed, 57 warnings, 19 subtests passed
+npm --prefix frontend test                              -> 19 passed across 6 test files
+npm --prefix frontend run lint                          -> 0 errors, 0 warnings
+npm --prefix frontend run build                         -> built in 11.89s (0 errors)
+```
+
 

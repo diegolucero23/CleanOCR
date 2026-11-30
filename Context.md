@@ -13,11 +13,12 @@
 *   **Infra:** Docker, Docker Compose.
 
 ## Active Status
-*   **Phase:** Phase 29 — Live Pre-Downscale Broadsheet & 3+ Column Escalation.
-*   **Status:** Integrated column-aware layout detection (`column_count` in `LAYOUT_PROMPT` & `detect_layout_info`), restricted `add_padding` to `column_count == 2`, and added pre-downscale native column slicing/tiling (`app/services/broadsheet_live.py`) in `ocr_processor.py` for `4+` columns, `mixed` layouts, oversized `3`-column scans, and `3`-column truncation fallback. All 257 backend pytest tests (+19 subtests) and 19 frontend vitest tests passing cleanly.
-*   **Next:** Commit Phase 29, run user E2E verification, and prepare a release.
+*   **Phase:** Phases 30 & 31 — Researcher Auditability, Native 1:1 Scan Viewer & HITL Passage Review.
+*   **Status:** Added native-resolution page image endpoint (`GET /jobs/{id}/pages/{n}/image`), per-page transcription strategy audit (`GET /jobs/{id}/audit`), and HITL passage review (`GET /jobs/{id}/review`, `POST /jobs/{id}/review/decisions`) wired into `DiffViewer.tsx` (`Native 1:1`, `Full-Res`, audit badge, and `PassageReviewPanel.tsx`). All 260 backend pytest tests (+19 subtests), 19 frontend vitest tests, `eslint`, and `vite build` passing cleanly.
+*   **Next:** Commit Phases 30 & 31, verify live in browser, and tag a release.
 
 ## Recent Decisions
+*   **2026-11-30:** **Researcher Auditability & HITL Passage Review (@PM / @Arch / @Eng / @Des / @QA):** Implemented `app/services/job_audit.py`, 4 new FastAPI endpoints in `server.py`, and `PassageReviewPanel.tsx` + `Native 1:1` / `Full-Res` viewer in `DiffViewer.tsx`. Verified with 260 pytest tests (+19 subtests), 19 vitest tests, 0 lint errors, and clean Vite build.
 *   **2026-11-30:** **Live Pre-Downscale Broadsheet & 3+ Column Escalation (@PM / @Arch / @Eng / @QA):** Closed the 3-column gap and eliminated pre-slice downscaling in `ocr_processor.py` (`broadsheet_live.py`, `google_vision.py`, `prompts.py`). Verified with strict TDD (`tests/test_broadsheet_live.py`, 4 passed; full suite 257 passed, 19 subtests).
 *   **2026-11-30:** **Broadsheet Seam Workflow (`propose -> inspect -> approve -> export`) (@PM / @Arch / @Eng / @QA):** Built `broadsheet_seam_workflow.py` and `broadsheet_seam_cli.py` with strict TDD, replacing scan-specific fixture scripts with a generic JSON-spec pipeline. Verified on synthetic tests (4/4) + full pytest suite (253 passed, 19 subtests) + real Nauvoo Neighbor 3/4 seam fixture.
 *   **2026-11-30:** **Live Hardening & Offline Broadsheet Prototype Audit (@QA):** Audited and verified all live-pipeline hardening (`pdf_converter.py`, `celery_worker.py`, `server.py`, `google_vision.py`) and standalone offline broadsheet modules (`broadsheet_crops.py`, `broadsheet_tile_join.py`, `broadsheet_repair.py`, `broadsheet_repair_export.py`, `scripts/debug/*.py`). Confirmed scan-specific fixtures remain isolated in `hermes-first-task/` and full backend (249 passed, 19 subtests) and frontend (19 passed, lint/build 0 errors) suites pass.

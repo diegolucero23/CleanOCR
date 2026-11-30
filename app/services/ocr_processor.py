@@ -126,7 +126,9 @@ def process_single_image(args):
                     if layout_info.get("column_count") == 3 and (
                         "MAX_TOKENS" in str(trunc_err) or "finish_reason" in str(trunc_err)
                     ):
-                        response_text = run_broadsheet_column_ocr(provider, opened_img, layout_info, gen_config)
+                        response_text = run_broadsheet_column_ocr(
+                            provider, opened_img, layout_info, gen_config, truncation_fallback=True
+                        )
                     else:
                         raise
 

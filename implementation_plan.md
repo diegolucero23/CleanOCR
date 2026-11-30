@@ -326,3 +326,20 @@ flowchart TD
 *   `app/services/broadsheet_live.py` (gutter detection, pre-downscale native slicing/tiling, escalation decision, assembly)
 *   `app/services/ocr_processor.py` (wire native `opened_img` through escalation check before `normalize_broadsheet_image`)
 *   `tests/test_broadsheet_live.py` (strict TDD suite)
+
+---
+
+## Phase 30 & 31: Researcher Auditability, Native Scan Viewer & HITL Passage Review (@PM / @Arch / @Des)
+
+### Goals (@PM)
+1. **Native-Resolution Scan Inspection (Phase 30):** Researchers must be able to view the unretouched native-resolution page PNG (`workspaces/{job_id}/images/page_XXX.png`) side-by-side at 1:1 scale or open it in a separate tab.
+2. **Per-Page Transcription Audit Trail (Phase 30):** Every processed page records *how* it was transcribed (`whole_page` vs. `native_column_crops`, `column_count`, `crop_count`, `layout_type`, `truncation_fallback`) in `ocr_json/page_XXX.json` and exposes it via `GET /jobs/{job_id}/audit` and a subtle badge in `DiffViewer.tsx`.
+3. **Human-in-the-Loop (HITL) Passage Review UI (Phase 31):** Surface uncertain/flagged OCR passages (`[?]`, `[illegible]`, `quality_warning`, or `review_proposals.json`) in `DiffViewer.tsx` (`PassageReviewPanel.tsx`) with native scan evidence and the 5 scholarly actions (`accept`, `reject`, `defer`, `mark_ambiguous`, `replace_selection`), persisted via `GET /jobs/{job_id}/review` and `POST /jobs/{job_id}/review/decisions`.
+
+### API & Service Contracts (@Arch)
+*   `GET /jobs/{job_id}/pages/{page_num}/image` -> `200 image/png` (native rendered page PNG) or `404`.
+*   `GET /jobs/{job_id}/audit` -> `{"job_id": str, "pages": [{"page": int, "strategy": str, "column_count": int, "crop_count": int, "layout_type": str, "truncation_fallback": bool, "is_blank": bool, "word_count": int}]}`.
+*   `GET /jobs/{job_id}/review` -> `{"job_id": str, "review_sha256": str, "proposals": [...], "saved_decisions": dict | null}`.
+*   `POST /jobs/{job_id}/review/decisions` -> validates `review_sha256`, saves `review_decisions.json`, applies scholarly edits to produce `reviewed_transcript.md`, returns `{"status": "saved", "job_id": str, "decision_count": int, "reviewed_markdown": str}`.
+*   New backend module: `app/services/job_audit.py`.
+*   New frontend component: `frontend/src/components/PassageReviewPanel.tsx` + updates to `DiffViewer.tsx` and `lib/api.ts`.

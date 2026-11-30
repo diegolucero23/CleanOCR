@@ -51,6 +51,14 @@ From the repository root, run `python -m app.services.broadsheet_repair_export <
 - **Whole-page path:** `column_count <= 2` (with `add_padding` restricted strictly to `column_count == 2`), or `column_count == 3` when native `max(w, h) <= 4096` and `w * h <= 36M`.
 - **Native column-crop escalation:** `column_count >= 4`, `layout_type == "mixed"`, `column_count == 3` with oversized native dimensions, or `column_count == 3` whole-page `MAX_TOKENS`/truncation fallback. Gutters are detected on a lightweight preview, mapped back to native coordinates, sliced **before** downscaling, tiled vertically with overlap if taller than `4096px`, and joined via `broadsheet_tile_join.join_tiles`.
 
+### Researcher auditability & HITL passage review (Phases 30 & 31)
+
+`app/services/job_audit.py` and `app/api/server.py` expose:
+- `GET /jobs/{job_id}/pages/{page_num}/image`: serves the unretouched native-resolution rendered PNG (`workspaces/{job_id}/images/page_XXX.png`).
+- `GET /jobs/{job_id}/audit`: returns per-page transcription strategy metadata (`whole_page` vs. `native_column_crops`, `column_count`, `crop_count`, `layout_type`, `truncation_fallback`).
+- `GET /jobs/{job_id}/review` & `POST /jobs/{job_id}/review/decisions`: extracts uncertain/flagged passages (`[?]`, `[illegible]`, `[unclear]`, `quality_warning`, or `review_proposals.json`) and applies SHA-256-bound scholarly decisions (`accept`, `reject`, `defer`, `mark_ambiguous`, `replace_selection`) to `review_decisions.json` and `output/reviewed_transcript.md`.
+- `DiffViewer.tsx` + `PassageReviewPanel.tsx` provide a **PDF / Native 1:1** scan toggle, **Full-Res** new-tab link, per-page strategy badge, and the **Passage Audit** tab.
+
 ### Partial OCR results
 
 The OCR coordinator passes the rendered-page filenames to the stitch callback. The callback compares that list with successful page-task results, so asynchronously rendered chunks do not shift the reported PDF page numbers. For a partial job, the status endpoint and live stream return the missing PDF page positions and any available Markdown. The stream treats `partial_failure` as terminal; 100% progress means processing has ended, not that every page was transcribed. This tracks OCR task failures on rendered pages, not omissions inside a successful transcription. Before dispatching OCR, the renderer compares the returned image filenames to the PDF page count. Missing, duplicate, or unexpected page images fail the job rather than treating the rendered subset as the complete document. The worker records the missing PDF page positions and does not queue OCR for that job. In `app/services/google_vision.py`, Gemini responses whose candidate `finish_reason` is reported and not `STOP` raise an error instead of returning a truncated transcript; this does not catch omissions inside a `STOP` response.

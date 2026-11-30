@@ -12,7 +12,7 @@ except ImportError:
     print("WARNING: python-magic not found. Uploads will be rejected (fail closed) until libmagic is installed.")
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Query
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pythonjsonlogger import json as jsonlogger
 from redis import Redis
@@ -557,6 +557,68 @@ async def get_job_by_id(
             },
         )
     return job.to_detail_dict()
+
+
+@app.get("/jobs/{job_id}/pages/{page_num}/image", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def get_job_page_image(job_id: str, page_num: int):
+    """Serve the unretouched native-resolution rendered PNG for a job page."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import resolve_page_image_path
+
+    img_path = resolve_page_image_path(config.WORKSPACES_DIR, job_id, page_num)
+    if img_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "code": "PAGE_IMAGE_NOT_FOUND",
+                    "message": f"Native page image {page_num} was not found for job {job_id}.",
+                }
+            },
+        )
+    return FileResponse(
+        path=str(img_path),
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@app.get("/jobs/{job_id}/audit", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def get_job_audit(job_id: str):
+    """Return per-page transcription strategy audit details for a job."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import build_job_audit
+
+    return build_job_audit(config.WORKSPACES_DIR, job_id)
+
+
+@app.get("/jobs/{job_id}/review", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def get_job_review(job_id: str):
+    """Return uncertain/conflicting passages and saved HITL decisions for a job."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import build_job_review
+
+    return build_job_review(config.WORKSPACES_DIR, job_id)
+
+
+@app.post("/jobs/{job_id}/review/decisions", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def post_job_review_decisions(job_id: str, payload: dict):
+    """Validate and apply HITL passage review decisions for a job."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import apply_review_decisions
+
+    try:
+        return apply_review_decisions(config.WORKSPACES_DIR, job_id, payload)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_REVIEW_DECISIONS",
+                    "message": str(exc),
+                }
+            },
+        )
 
 
 @app.post("/jobs/{job_id}/cancel", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
