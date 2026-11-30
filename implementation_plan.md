@@ -275,3 +275,28 @@ flowchart TD
 - [x] **Documentation Suggestions:** Suggested updates for `ARCHITECTURE.md` and `README.md`.
 
 *Handoff to @Eng to begin construction and strict test-first development.*
+
+---
+
+## Phase 28: Broadsheet Seam Workflow — Propose -> Inspect -> Approve -> Export (@Arch)
+
+### Module & CLI Layout
+*   **Core Service:** `app/services/broadsheet_seam_workflow.py` (`propose_seam_crops`, `approve_proposal`, `export_approved_crops`)
+*   **CLI Wrapper:** `scripts/debug/broadsheet_seam_cli.py` (`propose`, `approve`, `export`)
+*   **Tests:** `tests/test_broadsheet_seam_workflow.py`
+
+### Data Contracts & Invariants
+1. **Geometry Spec (`spec.json`):**
+   *   `source_size`: `[width, height]`
+   *   `row_range`: `[y0, y1]` (half-open vertical slice, `0 <= y0 < y1 <= height`)
+   *   `reading_order`: ordered list of region IDs
+   *   `overlap_pixels`: integer `>= 0` (shared strip width between adjacent seam-split regions)
+   *   `regions`: list of `{id, kind, box? | (left_inclusive[], right_exclusive[])}`
+2. **Proposal (`proposal.json` + `comparison.png`):**
+   *   `version: 1`, `status: "pending_review"`, `source_sha256`, `spec_sha256`, `source_size`, `row_range`, `overlap_pixels_per_row`, `verified_rows`, `regions`.
+   *   Fails closed on dimension mismatch, out-of-range coordinates, or non-monotonic seam ordering.
+3. **Approval (`approval.json`):**
+   *   `version: 1`, `approved: true`, `source_sha256`, `proposal_sha256`, `approved_by`, `approved_scope`, `approved_at`.
+4. **Export (`export_manifest.json` + native PNGs):**
+   *   Requires valid `approval.json` matching both `source_sha256` and `proposal_sha256`.
+   *   Writes lossless native-resolution PNGs per region with `255` outside the kept mask, verifies bit-exact pixel round-trip and shared-strip equality, and records `status: "approved_for_ocr"`.

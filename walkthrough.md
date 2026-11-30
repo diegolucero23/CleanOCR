@@ -609,4 +609,22 @@ npm --prefix frontend run lint                          -> 0 errors, 0 warnings
 npm --prefix frontend run build                         -> built in 11.48s (0 errors)
 ```
 
+---
+
+## Phase 28: Broadsheet Seam Workflow — Propose -> Inspect -> Approve -> Export (2026-11-30)
+
+Built the reusable, scan-agnostic offline seam workflow replacing one-off fixture scripts, using strict TDD (`@PM` -> `@Arch` -> `@Eng` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Propose & Inspect** | `propose_seam_crops` in `app/services/broadsheet_seam_workflow.py` validates geometry specs (rectangular boxes and per-row slanted seams), enforces monotonic overlap boundaries, and emits `proposal.json` + `comparison.png`. | `tests/test_broadsheet_seam_workflow.py::test_propose_rejects_out_of_order_seam_boundaries` |
+| **Explicit Approval Gate** | `approve_proposal` binds `source_sha256` and `proposal_sha256` into `approval.json`; `export_approved_crops` fails closed on missing, false, or mismatched digests. | `tests/test_broadsheet_seam_workflow.py::test_export_fails_closed_without_valid_approval` |
+| **Native Verified Export & CLI** | `export_approved_crops` + `scripts/debug/broadsheet_seam_cli.py` write lossless native PNGs with white (`255`) outside-mask pixels and verify bit-exact pixel round-trip and shared-strip equality. | `tests/test_broadsheet_seam_workflow.py::test_propose_inspect_approve_and_export_round_trip`, `test_cli_end_to_end`, plus Nauvoo Neighbor 3/4 seam smoke test |
+
+### Verification Outputs (Phase 28)
+```text
+C:/Python314/python.exe -m pytest -q tests/test_broadsheet_seam_workflow.py -> 4 passed in 1.50s
+C:/Python314/python.exe -m pytest -q tests/                                  -> 253 passed, 57 warnings, 19 subtests passed in 15.36s
+```
+
 
