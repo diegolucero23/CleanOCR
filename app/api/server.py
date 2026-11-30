@@ -356,9 +356,10 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
             response["file_size"] = db_job.file_size
             response["total_pages"] = db_job.total_pages
 
-            if db_job.status == "completed":
+            if db_job.status in ("completed", "partial_failure"):
                 response["progress"] = 100
-                response["message"] = "Processing complete."
+                response["message"] = (db_job.error_message or "Processing finished with missing pages."
+                                       if db_job.status == "partial_failure" else "Processing complete.")
                 response["processing_time"] = db_job.duration_seconds
                 response["complexity"] = db_job.complexity
                 if db_job.result and db_job.result.markdown_text:
@@ -404,9 +405,17 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
             response["progress"] = 10
             response["message"] = "Converting PDF to images..."
 
-    elif status == "completed":
+    elif status in ("completed", "partial_failure"):
         response["progress"] = 100
         response["message"] = "Processing complete."
+        if status == "partial_failure":
+            response["message"] = "Processing finished with missing pages."
+            try:
+                cached_error = redis_client.get(f"cache:{job_id}:error")
+                if cached_error:
+                    response["message"] = cached_error.decode("utf-8")
+            except Exception as exc:
+                logger.warning("Could not read partial OCR details: %s", exc)
 
         job_workspace = os.path.join(config.WORKSPACES_DIR, job_id)
         full_content_file = os.path.join(job_workspace, "output", "full_extracted_content.md")
@@ -424,7 +433,10 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
             except Exception:
                 pass
             if "markdown" not in response:
-                response["message"] = "Completed, but full_extracted_content.md not found."
+                if status == "partial_failure":
+                    response["message"] += " The Markdown output is unavailable."
+                else:
+                    response["message"] = "Completed, but full_extracted_content.md not found."
 
         try:
             upload_time_bytes = redis_client.get(f"cache:{job_id}:upload_time")
@@ -453,6 +465,12 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
 
     elif status == "failed":
         response["message"] = "Pipeline failed or encountered an error."
+        try:
+            cached_error = redis_client.get(f"cache:{job_id}:error")
+            if cached_error:
+                response["message"] = redact(cached_error.decode("utf-8"))
+        except Exception as exc:
+            logger.warning("Could not read OCR failure details: %s", exc)
 
     return response
 
@@ -678,11 +696,12 @@ async def stream_job_status(job_id: str):
             # Emit an event only when something meaningful changed.
             # For terminal states always emit so the client can close.
             snapshot_key = (status, payload.get("progress"), payload.get("markdown") is not None)
-            if snapshot_key != last_snapshot or status in ("completed", "failed"):
+            terminal = status in ("completed", "failed", "partial_failure")
+            if snapshot_key != last_snapshot or terminal:
                 last_snapshot = snapshot_key
                 yield f"data: {json.dumps(payload)}\n\n"
 
-            if status in ("completed", "failed"):
+            if terminal:
                 break
 
             # --- Stream duration bound ---

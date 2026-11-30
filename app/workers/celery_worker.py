@@ -3,6 +3,7 @@ import shutil
 import time
 import json
 import logging
+import re
 import redis
 from celery import Celery, chord
 from celery.schedules import crontab
@@ -189,7 +190,8 @@ def ocr_page_task(self, job_id: str, img_filename: str, input_images_dir: str, o
 
 
 @celery_app.task(name="stitch_markdown_task", bind=True, max_retries=3, default_retry_delay=30)
-def stitch_markdown_task(self, results, job_id: str, ocr_json_dir: str, final_md_dir: str, metadata_file: str, file_hash: str):
+def stitch_markdown_task(self, results, job_id: str, ocr_json_dir: str, final_md_dir: str,
+                         metadata_file: str, file_hash: str, expected_images=None):
     """
     Stitch all per-page OCR JSON files into a single Markdown document.
 
@@ -202,8 +204,19 @@ def stitch_markdown_task(self, results, job_id: str, ocr_json_dir: str, final_md
         # the page permanently failed (see ocr_page_task).
         page_results = list(results) if isinstance(results, (list, tuple)) else []
         succeeded = sum(1 for r in page_results if r)
-        if page_results and succeeded == 0:
-            message = f"OCR failed on all {len(page_results)} pages; no text was extracted."
+        failed_pages = []
+        total_count = len(page_results) if page_results else 1
+        if expected_images is not None:
+            # PDF chunks finish out of order. Use actual filenames, not chord positions.
+            expected = set(expected_images)
+            missing = expected.difference(r for r in page_results if isinstance(r, str))
+            total_count = len(expected)
+            succeeded = total_count - len(missing)
+            failed_pages = sorted(int(match[1]) for name in missing
+                                  if (match := re.fullmatch(r"page_(\d+)\.png", name)))
+        page_detail = (" PDF pages: " + ", ".join(map(str, failed_pages)) + ".") if failed_pages else ""
+        if (page_results or expected_images) and succeeded == 0:
+            message = f"OCR failed on all {total_count} pages; no text was extracted." + page_detail
             logger.error("Job failed: no pages were OCR'd", extra={"job_id": job_id, "pages": len(page_results)})
             try:
                 with get_db_context() as db:
@@ -217,6 +230,7 @@ def stitch_markdown_task(self, results, job_id: str, ocr_json_dir: str, final_md
                 logger.warning("Failed to persist job failure to DB", extra={"job_id": job_id, "error": str(db_e)})
             r = redis.Redis.from_url(celery_app.conf.broker_url)
             # Do not cache cache:{file_hash} -> job_id: a re-upload must reprocess.
+            r.set(f"cache:{job_id}:error", message)
             r.set(f"cache:{job_id}:status", "failed")
             r.set(f"cache:{job_id}:end_time", time.time())
             return "failed"
@@ -234,8 +248,8 @@ def stitch_markdown_task(self, results, job_id: str, ocr_json_dir: str, final_md
         word_count = len(markdown_content.split())
         end_time = time.time()
 
-        total_count = len(page_results) if page_results else 1
-        has_partial_failures = bool(page_results and succeeded < total_count)
+        has_partial_failures = bool((page_results or expected_images) and succeeded < total_count)
+        failure_message = f"{total_count - succeeded} of {total_count} pages failed during extraction and were skipped." + page_detail
         job_status = "partial_failure" if has_partial_failures else "completed"
 
         # 1. Update Database Record
@@ -246,7 +260,7 @@ def stitch_markdown_task(self, results, job_id: str, ocr_json_dir: str, final_md
                     db_job.status = job_status
                     db_job.end_time = end_time
                     if has_partial_failures:
-                        db_job.error_message = f"{total_count - succeeded} of {total_count} pages failed during extraction and were skipped."
+                        db_job.error_message = failure_message
                     if db_job.upload_time:
                         db_job.duration_seconds = round(end_time - db_job.upload_time, 2)
                     mb_size = (db_job.file_size or 0) / (1024 * 1024)
@@ -285,9 +299,9 @@ def stitch_markdown_task(self, results, job_id: str, ocr_json_dir: str, final_md
             r.set(f"cache:{file_hash}", job_id)
 
         r.set(f"cache:{job_id}:end_time", end_time)
-        r.set(f"cache:{job_id}:status", job_status)
         if has_partial_failures:
-            r.set(f"cache:{job_id}:error", f"{total_count - succeeded} of {total_count} pages failed during extraction and were skipped.")
+            r.set(f"cache:{job_id}:error", failure_message)
+        r.set(f"cache:{job_id}:status", job_status)
         return "partial_failure" if has_partial_failures else "done"
 
     except Exception as exc:
@@ -355,11 +369,10 @@ def run_ocr_pipeline(self, job_id: str, pdf_path: str, file_hash: str = None, me
             extra={"job_id": job_id},
         )
 
-        ocr_tasks = [
-            ocr_page_task.s(job_id, os.path.basename(img_path), input_images_dir, ocr_json_dir)
-            for img_path in generated_files
-        ]
-        callback = stitch_markdown_task.s(job_id, ocr_json_dir, final_md_dir, metadata_file, file_hash)
+        image_names = [os.path.basename(path) for path in generated_files]
+        ocr_tasks = [ocr_page_task.s(job_id, name, input_images_dir, ocr_json_dir) for name in image_names]
+        callback = stitch_markdown_task.s(job_id, ocr_json_dir, final_md_dir, metadata_file, file_hash,
+                                         expected_images=image_names)
         chord(ocr_tasks)(callback)
 
         return {"status": "dispatched", "job_id": job_id}
@@ -367,6 +380,10 @@ def run_ocr_pipeline(self, job_id: str, pdf_path: str, file_hash: str = None, me
     except Exception as e:
         logger.error("Job failed", extra={"job_id": job_id, "error": redact(e)}, exc_info=True)
         r = redis.Redis.from_url(celery_app.conf.broker_url)
+        if isinstance(e, convert_pdf.PDFRenderCoverageError):
+            r.set(f"cache:{job_id}:error", redact(e))
+            r.set(f"cache:{job_id}:total_pages", e.total_pages)
+            r.set(f"cache:{job_id}:completed_pages", 0)
         r.set(f"cache:{job_id}:status", "failed")
         try:
             with get_db_context() as db:
@@ -374,6 +391,9 @@ def run_ocr_pipeline(self, job_id: str, pdf_path: str, file_hash: str = None, me
                 if db_job:
                     db_job.status = "failed"
                     db_job.error_message = redact(e)
+                    if isinstance(e, convert_pdf.PDFRenderCoverageError):
+                        db_job.total_pages = e.total_pages
+                        db_job.processed_pages = 0
         except Exception:
             pass
         raise e

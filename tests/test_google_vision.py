@@ -165,6 +165,18 @@ class TestActivModelSelection:
 # ---------------------------------------------------------------------------
 
 class TestLayoutAndThinkingConfig:
+    def test_incomplete_finish_reason_fails_instead_of_returning_partial_text(self):
+        mock_response = MagicMock()
+        mock_response.text = "partial transcript"
+        mock_response.candidates = [MagicMock(finish_reason="MAX_TOKENS")]
+
+        with patch("app.services.google_vision.genai.Client") as mock_client_cls, \
+             patch("app.services.google_vision.cost_guard.register_call"):
+            mock_client_cls.return_value.models.generate_content.return_value = mock_response
+            provider = GoogleVisionProvider("test-key")
+            with pytest.raises(RuntimeError, match="MAX_TOKENS"):
+                provider._call("gemini-3.1-flash-lite", ["prompt"], {})
+
     def test_detect_layout_type_uses_layout_model_in_pro_tier(self):
         """detect_layout_type must use LAYOUT_MODEL_NAME, not PRO_MODEL_NAME."""
         from PIL import Image

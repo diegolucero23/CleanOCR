@@ -143,5 +143,10 @@ class GoogleVisionProvider(OCRProvider):
             contents=contents,
             config=config,
         )
+        candidates = getattr(response, "candidates", None)
+        if candidates and not isinstance(candidates[0].finish_reason, type(None)):
+            reason = getattr(candidates[0].finish_reason, "name", str(candidates[0].finish_reason))
+            if reason not in ("STOP", "FinishReason.STOP") and not reason.endswith(".STOP"):
+                raise RuntimeError(f"Gemini response ended before completion ({reason})")
         return response.text
 

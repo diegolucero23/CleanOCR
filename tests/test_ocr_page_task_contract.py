@@ -44,12 +44,13 @@ def _seed_job(job_id: str, total_pages: int) -> None:
                         upload_time=1.0))
 
 
-def _run_stitch(job_id: str, results, tmp_path):
+def _run_stitch(job_id: str, results, tmp_path, expected_images=None):
     redis_mock = MagicMock()
     with patch("app.workers.celery_worker.stitch_to_markdown.stitch_markdown"), \
          patch("app.workers.celery_worker.redis.Redis.from_url", return_value=redis_mock):
         stitch_markdown_task(results, job_id, str(tmp_path / "ocr_json"), str(tmp_path / "out"),
-                             str(tmp_path / "metadata.json"), f"hash-{job_id}")
+                             str(tmp_path / "metadata.json"), f"hash-{job_id}",
+                             **({"expected_images": expected_images} if expected_images is not None else {}))
     with database.get_db_context() as db:
         job = db.get(JobModel, job_id)
         return job.status, job.processed_pages, job.error_message, redis_mock
@@ -78,6 +79,53 @@ def test_partial_success_completes_with_accurate_page_count(tmp_path):
     assert status == "partial_failure"
     assert processed == 2
     assert call(f"cache:{job_id}:status", "partial_failure") in redis_mock.set.call_args_list
+
+
+def test_partial_success_identifies_missing_source_pages(tmp_path):
+    job_id = str(uuid.uuid4())
+    _seed_job(job_id, total_pages=4)
+    status, processed, error, cache = _run_stitch(
+        job_id, [None, None, "page_003.png", "page_004.png"], tmp_path,
+        ["page_002.png", "page_001.png", "page_003.png", "page_004.png"])
+    assert status == "partial_failure"
+    assert processed == 2
+    assert error == "2 of 4 pages failed during extraction and were skipped. PDF pages: 1, 2."
+    assert call(f"cache:{job_id}:error", error) in cache.set.call_args_list
+
+
+def test_render_gap_fails_before_dispatch_and_reports_source_pages(tmp_path):
+    import pytest
+    from app.workers import celery_worker as worker
+
+    job_id = str(uuid.uuid4())
+    _seed_job(job_id, total_pages=12)
+    source = tmp_path / 'scan.pdf'
+    source.touch()
+    info = {'Pages': 12, **{f'Page {n} size': '612 x 792 pts' for n in range(1, 13)}}
+    cache = MagicMock()
+
+    def render_chunk(path, output, start, end, poppler):
+        if start == 11:
+            raise TimeoutError('render timeout')
+        return [f'{output}/page_{n:03d}.png' for n in range(start, end + 1)]
+
+    with patch.object(worker.config, 'WORKSPACES_DIR', str(tmp_path)), \
+         patch.object(worker.convert_pdf, 'pdfinfo_from_path', return_value=info), \
+         patch.object(worker.convert_pdf, 'process_pdf_chunk', side_effect=render_chunk), \
+         patch.object(worker.redis.Redis, 'from_url', return_value=cache), \
+         patch.object(worker, 'chord') as dispatch:
+        with pytest.raises(RuntimeError, match=r'PDF pages: 11, 12\.'):
+            worker.run_ocr_pipeline(job_id, str(source))
+        dispatch.assert_not_called()
+
+    with database.get_db_context() as db:
+        job = db.get(JobModel, job_id)
+        assert job is not None
+        assert job.status == 'failed'
+        assert 'PDF pages: 11, 12.' in job.error_message
+        assert job.total_pages == 12
+        assert job.processed_pages == 0
+        assert call(f'cache:{job_id}:error', job.error_message) in cache.set.call_args_list
 
 
 # ---------------------------------------------------------------------------

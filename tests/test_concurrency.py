@@ -37,7 +37,8 @@ def test_convert_pdf_uses_process_pool_executor():
         mock_instance.submit.return_value = mock_future
 
         # We need to simulate the execution of the function
-        pdf_converter.convert_pdf_in_chunks(dummy_pdf_path, dummy_output_folder, chunk_size=2)
+        with pytest.raises(pdf_converter.PDFRenderCoverageError):
+            pdf_converter.convert_pdf_in_chunks(dummy_pdf_path, dummy_output_folder, chunk_size=2)
 
         # Assert that the ProcessPoolExecutor was actually used
         mock_executor.assert_called()
