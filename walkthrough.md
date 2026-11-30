@@ -587,4 +587,26 @@ npm --prefix frontend run lint                          -> 0 errors, 0 warnings
 npm --prefix frontend run build                         -> built in 8.49s (0 errors)
 ```
 
+---
+
+## Phase 27: Live OCR Pipeline Hardening & Offline Broadsheet Prototype (2026-11-30)
+
+Audited and verified the live pipeline hardening fixes alongside the standalone offline broadsheet prototype modules (keeping scan-specific fixtures out of the repository).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Fail-Closed PDF Render Coverage** | Added `PDFRenderCoverageError` in `app/services/pdf_converter.py` so missing, duplicate, or unexpected page PNGs fail before OCR dispatch and returned paths are sorted by page number. | `tests/test_ocr_page_task_contract.py::test_render_gap_fails_before_dispatch_and_reports_source_pages`, `tests/test_concurrency.py` |
+| **Accurate Missing Page Reporting** | Passed `expected_images` from `run_ocr_pipeline` to `stitch_markdown_task` in `app/workers/celery_worker.py` so out-of-order chunks still report exact missing `PDF pages: ...` and persist error details to DB and Redis. | `tests/test_ocr_page_task_contract.py::test_partial_success_identifies_missing_source_pages` |
+| **Partial Failure Status & SSE** | Updated `_build_status_payload` and `stream_job_status` in `app/api/server.py` to treat `partial_failure` as terminal, preserve available Markdown, and surface redacted `cache:{job_id}:error` messages. | `tests/test_partial_status.py` |
+| **Gemini Truncation Guard** | Updated `GoogleVisionProvider._call` in `app/services/google_vision.py` to raise `RuntimeError` when a candidate `finish_reason` is reported and not `STOP` (e.g., `MAX_TOKENS`). | `tests/test_google_vision.py::TestLayoutAndThinkingConfig::test_incomplete_finish_reason_fails_instead_of_returning_partial_text` |
+| **Offline Broadsheet Prototype** | Added standalone, non-integrated modules (`broadsheet_crops.py`, `broadsheet_tile_join.py`, `broadsheet_repair.py`, `broadsheet_repair_export.py`) and debug CLIs (`verify_burton_column_rules.py`, `review_broadsheet_layout.py`) documented in `ARCHITECTURE.md`. | `tests/test_broadsheet_crops.py`, `test_broadsheet_review.py`, `test_broadsheet_tile_join.py`, `test_broadsheet_repair.py`, `test_broadsheet_repair_export.py`, `test_burton_column_rules_cli.py` |
+
+### Verification Outputs (2026-11-30)
+```text
+C:/Python314/python.exe -m pytest -q tests/             -> 249 passed, 57 warnings, 19 subtests passed in 15.59s
+npm --prefix frontend test                              -> 19 passed across 6 test files
+npm --prefix frontend run lint                          -> 0 errors, 0 warnings
+npm --prefix frontend run build                         -> built in 11.48s (0 errors)
+```
+
 

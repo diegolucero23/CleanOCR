@@ -13,6 +13,38 @@ CleanOCR is a three-process distributed system: a **FastAPI web server** accepts
 
 ---
 
+## Offline broadsheet crop prototype
+
+`app/services/broadsheet_crops.py` is a standalone prototype; the API, worker, and default Gemini path do not call it. `parse_layout` accepts an object with `regions` (`id`, `kind`, `box`) and `reading_order` (a list containing each ID once). Boxes use integer `[left, top, right, bottom]` coordinates from 0 to 1000, measured from the top left. The preview and original raster must represent the same page extent and orientation. Validation checks the schema and bounds; it does not check whether a gutter crosses ink or a region was omitted.
+
+Use `iter_crops(original, layout)` before resizing anything. For tall columns, `iter_crops(original, layout, max_height=3500, overlap=200)` yields top-to-bottom tiles with one-based tile indices and half-open original-pixel boxes. These numbers are demo settings, not Gemini limits. `render_overlay(original, layout)` draws numbered regions on a separate preview. No transcription, API upload, or text merging is performed.
+
+Verify the module in isolation with `python -m unittest discover -s tests -p test_broadsheet_crops.py -v`.
+
+To replay the Burton page 3 geometry diagnostic from a full-page PNG, run `python scripts/debug/verify_burton_column_rules.py path/to/page_003.png --overlay burton-rules.png`. It checks four printed rules against the Burton baseline, prints their fitted endpoints as JSON, and exits nonzero if evidence is insufficient or a fit is outside tolerance. This fixture-specific diagnostic uses seeded search windows; it is not a general column detector or an ink-clipping check. No model or service is required. Add `--crops-dir <new-directory>` to compare old and candidate straight cuts against a thresholded preview, export five full-resolution candidate PNGs, and save the per-band text-edge measurements and review flags in `report.json`. This heuristic does not certify the gutters or apply deskew; review flags mean the crops are not yet ready for the OCR benchmark.
+
+---
+
+## Offline layout review
+
+`python scripts/debug/review_broadsheet_layout.py init <page.png> <crop-report.json> <baseline.json>` imports the measured crop boxes and flags. Copy the baseline to an edited JSON file. Edit each region's `[left, top, right, bottom]` source-pixel box and `reading_order`; for a shared edge, update both neighbors. Apply with `python scripts/debug/review_broadsheet_layout.py review <page.png> <baseline.json> <edited.json> <new-output-directory>`. The script checks the source fingerprint, exports only new or pixel-changed crops, and writes an overlay plus `review.json` listing unchanged and removed regions. Baseline flags survive edits; this tool does not declare the crop safe, authorize OCR, or change the live pipeline.
+
+### Offline OCR tile join
+
+`app/services/broadsheet_tile_join.py` joins adjacent OCR tiles of the same region only when their source rows overlap and the two transcriptions share a unique, exact multi-line suffix/prefix match (ignoring whitespace for matching only). It preserves the retained lines and original hyphens; short, conflicting, repeated, or explicitly uncertain overlaps return `review_needed` without merged text. Callers must ensure both tiles refer to the same source raster and retain the raw replies. This is separate from the page stitcher and is not wired into live OCR.
+
+### Targeted transcription review
+
+`app/services/broadsheet_repair.py` compares an already selected whole-page passage with a crop transcript between the same two unique context anchors. It preserves exact source offsets and both versions, treating whitespace-only changes as agreement. Missing or ambiguous anchors prevent a proposal. It does not identify passages automatically, choose the correct reading, modify the transcript, or call Gemini.
+
+### Exporting reviewed repairs
+
+From the repository root, run `python -m app.services.broadsheet_repair_export <source.txt> <review.json> <decisions.json> <new-output-directory>`. The decision file must contain `review_sha256` (hash of the exact review file) and a `decisions` map with exactly one `accept`, `reject`, `defer`, or `mark_ambiguous` per proposal ID. `mark_ambiguous` preserves shared edge characters, inserts an editorial `[unclear]` marker and Markdown footnote, and records the baseline, crop, and optional reviewer alternatives (`alternatives` map from proposal ID to list of readings) as unresolved. OCR readings are not independent historical witnesses. This is a CleanOCR notation, not TEI XML or certification that a historian consulted the original; `defer` leaves the text unmarked. Accepted decisions apply the **entire candidate span**; inspect all changes in the candidate first. The exporter rejects stale source hashes or spans and overlapping accepted edits. It creates a separate `transcript.txt` and `audit.json` without changing the source, performing OCR, or integrating with the live pipeline.
+
+### Partial OCR results
+
+The OCR coordinator passes the rendered-page filenames to the stitch callback. The callback compares that list with successful page-task results, so asynchronously rendered chunks do not shift the reported PDF page numbers. For a partial job, the status endpoint and live stream return the missing PDF page positions and any available Markdown. The stream treats `partial_failure` as terminal; 100% progress means processing has ended, not that every page was transcribed. This tracks OCR task failures on rendered pages, not omissions inside a successful transcription. Before dispatching OCR, the renderer compares the returned image filenames to the PDF page count. Missing, duplicate, or unexpected page images fail the job rather than treating the rendered subset as the complete document. The worker records the missing PDF page positions and does not queue OCR for that job. In `app/services/google_vision.py`, Gemini responses whose candidate `finish_reason` is reported and not `STOP` raise an error instead of returning a truncated transcript; this does not catch omissions inside a `STOP` response.
+
 ## 2. Repository Map
 
 ```
