@@ -1,6 +1,7 @@
 import os
 import re
 import concurrent.futures
+from collections import Counter
 from pdf2image import convert_from_path, pdfinfo_from_path
 from pdf2image.exceptions import PDFInfoNotInstalledError, PDFPageCountError
 from app.core import config
@@ -8,6 +9,17 @@ from app.core import image_utils
 
 # Matches pdfinfo per-page size values, e.g. "612 x 792 pts (letter)"
 _PAGE_SIZE_VALUE_RE = re.compile(r"([\d.]+)\s*x\s*([\d.]+)\s*pts")
+
+
+class PDFRenderCoverageError(RuntimeError):
+    """The renderer did not produce exactly one image per PDF page."""
+
+    def __init__(self, total_pages: int, missing: list[int], unexpected: bool):
+        self.total_pages = total_pages
+        detail = f" PDF pages: {', '.join(map(str, missing))}." if missing else ""
+        if unexpected:
+            detail += " Extra or duplicate page images were returned."
+        super().__init__("PDF rendering was incomplete or inconsistent. OCR was not started." + detail)
 
 
 def find_oversized_pages(pdf_info: dict, dpi: int) -> list:
@@ -124,9 +136,17 @@ def convert_pdf_in_chunks(pdf_path, output_folder, chunk_size=10):
                 except Exception as exc:
                     print(f"Chunk generation generated an exception: {exc}")
                     
+        expected = {f"page_{n:03}.png": n for n in range(1, total_pages + 1)}
+        counts = Counter(os.path.basename(path) for path in generated_files)
+        missing = [n for name, n in expected.items() if counts[name] == 0]
+        unexpected = any(name not in expected or count != 1 for name, count in counts.items())
+        if missing or unexpected:
+            raise PDFRenderCoverageError(total_pages, missing, unexpected)
         print(f"Done! Saved to '{output_folder}'.")
-        return generated_files
+        return sorted(generated_files, key=lambda path: expected[os.path.basename(path)])
 
+    except PDFRenderCoverageError:
+        raise
     except Exception as e:
         print(f"Error: {e}")
         return []

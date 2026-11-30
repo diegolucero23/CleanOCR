@@ -160,7 +160,7 @@ export const subscribeToJobStatus = (
 export interface PersistedJobSummary {
     id: string;
     filename: string;
-    status: 'queued' | 'processing' | 'completed' | 'failed' | 'cached';
+    status: 'queued' | 'processing' | 'completed' | 'failed' | 'cached' | 'cancelled' | 'partial_failure';
     progress: number;
     page_count?: number;
     file_size_bytes?: number;
@@ -281,4 +281,96 @@ export const fetchJobs = async (params?: {
 export const fetchJobDetail = async (jobId: string): Promise<PersistedJobSummary & { markdown?: string }> => {
     const response = await API.get<RawRecord>(`/jobs/${jobId}`);
     return normalizeJobDetail(response.data);
+};
+
+export const cancelJob = async (
+    jobId: string,
+    reason = 'Cancelled by user request'
+): Promise<{ job_id: string; status: string; message: string }> => {
+    const response = await API.post(`/jobs/${jobId}/cancel`, { reason });
+    return response.data;
+};
+
+export interface ScanQualityInfo {
+    status: 'good' | 'low_resolution' | 'blurry' | string;
+    px_per_column: number;
+    sharpness_score: number;
+    warning?: string | null;
+}
+
+export interface PageAuditEntry {
+    page: number;
+    strategy: string;
+    column_count: number;
+    crop_count: number;
+    crop_boxes?: number[][];
+    layout_type: string;
+    truncation_fallback: boolean;
+    join_warnings?: string[];
+    scan_quality?: ScanQualityInfo | null;
+    is_blank: boolean;
+    word_count: number;
+    quality_warning?: string | null;
+}
+
+export interface JobAuditResponse {
+    job_id: string;
+    pages: PageAuditEntry[];
+}
+
+export interface ReviewProposal {
+    id: string;
+    page: number;
+    title: string;
+    source_text: string;
+    candidate?: string | null;
+    reason: string;
+    image_url: string;
+}
+
+export interface JobReviewResponse {
+    job_id: string;
+    review_sha256: string;
+    proposals: ReviewProposal[];
+    saved_decisions?: {
+        decisions?: Record<string, string>;
+        alternatives?: Record<string, string[]>;
+        annotations?: Record<string, { preferred?: string; reasoning?: string; evidence?: string }>;
+        selections?: Record<string, { original: string; replacement: string }>;
+    } | null;
+}
+
+export const getPageImageUrl = (jobId: string, pageNum: number): string =>
+    `/api/jobs/${jobId}/pages/${pageNum}/image`;
+
+export const fetchJobAudit = async (jobId: string): Promise<JobAuditResponse> => {
+    const response = await API.get<JobAuditResponse>(`/jobs/${jobId}/audit`);
+    return response.data;
+};
+
+export const fetchJobReview = async (jobId: string): Promise<JobReviewResponse> => {
+    const response = await API.get<JobReviewResponse>(`/jobs/${jobId}/review`);
+    return response.data;
+};
+
+export const submitReviewDecisions = async (
+    jobId: string,
+    payload: {
+        review_sha256: string;
+        decisions: Record<string, string>;
+        alternatives?: Record<string, string[]>;
+        annotations?: Record<string, { preferred?: string; reasoning?: string; evidence?: string }>;
+        selections?: Record<string, { original: string; replacement: string }>;
+    }
+): Promise<{ status: string; job_id: string; decision_count: number; reviewed_markdown: string }> => {
+    const response = await API.post(`/jobs/${jobId}/review/decisions`, payload);
+    return response.data;
+};
+
+export const submitPageEdit = async (
+    jobId: string,
+    payload: { page: number; markdown: string; editor?: string }
+): Promise<{ status: string; job_id: string; page: number; reviewed_markdown: string }> => {
+    const response = await API.post(`/jobs/${jobId}/review/edits`, payload);
+    return response.data;
 };

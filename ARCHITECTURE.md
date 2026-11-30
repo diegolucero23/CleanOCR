@@ -13,6 +13,58 @@ CleanOCR is a three-process distributed system: a **FastAPI web server** accepts
 
 ---
 
+## Offline broadsheet crop prototype
+
+`app/services/broadsheet_crops.py` is a standalone prototype; the API, worker, and default Gemini path do not call it. `parse_layout` accepts an object with `regions` (`id`, `kind`, `box`) and `reading_order` (a list containing each ID once). Boxes use integer `[left, top, right, bottom]` coordinates from 0 to 1000, measured from the top left. The preview and original raster must represent the same page extent and orientation. Validation checks the schema and bounds; it does not check whether a gutter crosses ink or a region was omitted.
+
+Use `iter_crops(original, layout)` before resizing anything. For tall columns, `iter_crops(original, layout, max_height=3500, overlap=200)` yields top-to-bottom tiles with one-based tile indices and half-open original-pixel boxes. These numbers are demo settings, not Gemini limits. `render_overlay(original, layout)` draws numbered regions on a separate preview. No transcription, API upload, or text merging is performed.
+
+Verify the module in isolation with `python -m unittest discover -s tests -p test_broadsheet_crops.py -v`.
+
+To replay the Burton page 3 geometry diagnostic from a full-page PNG, run `python scripts/debug/verify_burton_column_rules.py path/to/page_003.png --overlay burton-rules.png`. It checks four printed rules against the Burton baseline, prints their fitted endpoints as JSON, and exits nonzero if evidence is insufficient or a fit is outside tolerance. This fixture-specific diagnostic uses seeded search windows; it is not a general column detector or an ink-clipping check. No model or service is required. Add `--crops-dir <new-directory>` to compare old and candidate straight cuts against a thresholded preview, export five full-resolution candidate PNGs, and save the per-band text-edge measurements and review flags in `report.json`. This heuristic does not certify the gutters or apply deskew; review flags mean the crops are not yet ready for the OCR benchmark.
+
+---
+
+## Offline layout review
+
+`python scripts/debug/review_broadsheet_layout.py init <page.png> <crop-report.json> <baseline.json>` imports the measured crop boxes and flags. Copy the baseline to an edited JSON file. Edit each region's `[left, top, right, bottom]` source-pixel box and `reading_order`; for a shared edge, update both neighbors. Apply with `python scripts/debug/review_broadsheet_layout.py review <page.png> <baseline.json> <edited.json> <new-output-directory>`. The script checks the source fingerprint, exports only new or pixel-changed crops, and writes an overlay plus `review.json` listing unchanged and removed regions. Baseline flags survive edits; this tool does not declare the crop safe, authorize OCR, or change the live pipeline.
+
+### Offline OCR tile join
+
+`app/services/broadsheet_tile_join.py` joins adjacent OCR tiles of the same region only when their source rows overlap and the two transcriptions share a unique, exact multi-line suffix/prefix match (ignoring whitespace for matching only). It preserves the retained lines and original hyphens; short, conflicting, repeated, or explicitly uncertain overlaps return `review_needed` without merged text. Callers must ensure both tiles refer to the same source raster and retain the raw replies. This is separate from the page stitcher and is not wired into live OCR.
+
+### Targeted transcription review
+
+`app/services/broadsheet_repair.py` compares an already selected whole-page passage with a crop transcript between the same two unique context anchors. It preserves exact source offsets and both versions, treating whitespace-only changes as agreement. Missing or ambiguous anchors prevent a proposal. It does not identify passages automatically, choose the correct reading, modify the transcript, or call Gemini.
+
+### Exporting reviewed repairs
+
+From the repository root, run `python -m app.services.broadsheet_repair_export <source.txt> <review.json> <decisions.json> <new-output-directory>`. The decision file must contain `review_sha256` (hash of the exact review file) and a `decisions` map with exactly one `accept`, `reject`, `defer`, or `mark_ambiguous` per proposal ID. `mark_ambiguous` preserves shared edge characters, inserts an editorial `[unclear]` marker and Markdown footnote, and records the baseline, crop, and optional reviewer alternatives (`alternatives` map from proposal ID to list of readings) as unresolved. OCR readings are not independent historical witnesses. This is a CleanOCR notation, not TEI XML or certification that a historian consulted the original; `defer` leaves the text unmarked. Accepted decisions apply the **entire candidate span**; inspect all changes in the candidate first. The exporter rejects stale source hashes or spans and overlapping accepted edits. It creates a separate `transcript.txt` and `audit.json` without changing the source, performing OCR, or integrating with the live pipeline.
+
+### Broadsheet seam workflow (propose -> inspect -> approve -> export)
+
+`app/services/broadsheet_seam_workflow.py` and `scripts/debug/broadsheet_seam_cli.py` provide a scan-agnostic offline workflow for curved/slanted or rectangular column seams: `propose` validates geometry specs against source dimensions and renders a `comparison.png` board + `proposal.json` (`pending_review`); `approve` binds `source_sha256` and `proposal_sha256` into `approval.json`; `export` fails closed without valid matching approval, writes native-resolution lossless PNGs with white (`255`) outside-mask pixels, and verifies bit-exact pixel round-trip and shared-strip overlap equality before writing `export_manifest.json` (`approved_for_ocr`). It remains isolated from the live FastAPI/Celery pipeline.
+
+### Live pre-downscale broadsheet & 3+ column escalation
+
+`app/services/broadsheet_live.py`, `app/core/prompts.py` (`LAYOUT_PROMPT` returning `layout_type` and `column_count`), `app/services/google_vision.py` (`detect_layout_info`), and `app/services/ocr_processor.py` route pages before whole-page downscaling:
+- **Whole-page path:** `column_count <= 2` (with `add_padding` restricted strictly to `column_count == 2`), or `column_count == 3` when native `max(w, h) <= 4096` and `w * h <= 36M`.
+- **Native column-crop escalation:** `column_count >= 4`, `layout_type == "mixed"`, `column_count == 3` with oversized native dimensions, or `column_count == 3` whole-page `MAX_TOKENS`/truncation fallback. Gutters are detected on a lightweight preview, mapped back to native coordinates, sliced **before** downscaling, tiled vertically with overlap if taller than `4096px`, and joined via `broadsheet_tile_join.join_tiles`.
+
+### Researcher auditability & HITL passage review (Phases 30 & 31)
+
+`app/services/job_audit.py` and `app/api/server.py` expose:
+- `GET /jobs/{job_id}/pages/{page_num}/image`: serves the unretouched native-resolution rendered PNG (`workspaces/{job_id}/images/page_XXX.png`).
+- `GET /jobs/{job_id}/audit`: returns per-page transcription strategy metadata (`whole_page` vs. `native_column_crops`, `column_count`, `crop_count`, `layout_type`, `truncation_fallback`).
+- `GET /jobs/{job_id}/review` & `POST /jobs/{job_id}/review/decisions`: extracts uncertain/flagged passages (`[?]`, `[illegible]`, `[unclear]`, `quality_warning`, or `review_proposals.json`) and applies SHA-256-bound scholarly decisions (`accept`, `reject`, `defer`, `mark_ambiguous`, `replace_selection`) to `review_decisions.json` and `output/reviewed_transcript.md`.
+- `POST /jobs/{job_id}/review/edits`: saves direct per-page researcher edits into `output/reviewed_transcript.md` and `review_edits.json`.
+- `transcription_audit` now also records `crop_boxes`, `join_warnings`, and `scan_quality` (`px_per_column` + Laplacian sharpness; auto-flagged in `GET /jobs/{job_id}/review`).
+- `DiffViewer.tsx` + `PassageReviewPanel.tsx` provide a **PDF / Native 1:1** scan toggle, **Slices** SVG overlay, **Full-Res** new-tab link, compressed strategy badge (`NC·7c·14s` / `WP·2c`) with provenance popover, scan-quality warning banner, **Edit Page** mode, and the **Passage Audit** tab.
+
+### Partial OCR results
+
+The OCR coordinator passes the rendered-page filenames to the stitch callback. The callback compares that list with successful page-task results, so asynchronously rendered chunks do not shift the reported PDF page numbers. For a partial job, the status endpoint and live stream return the missing PDF page positions and any available Markdown. The stream treats `partial_failure` as terminal; 100% progress means processing has ended, not that every page was transcribed. This tracks OCR task failures on rendered pages, not omissions inside a successful transcription. Before dispatching OCR, the renderer compares the returned image filenames to the PDF page count. Missing, duplicate, or unexpected page images fail the job rather than treating the rendered subset as the complete document. The worker records the missing PDF page positions and does not queue OCR for that job. In `app/services/google_vision.py`, Gemini responses whose candidate `finish_reason` is reported and not `STOP` raise an error instead of returning a truncated transcript; this does not catch omissions inside a `STOP` response.
+
 ## 2. Repository Map
 
 ```
@@ -270,6 +322,7 @@ and behind `/api` in production.
 | Method | Path | Auth Required | Rate Limit | Request | Response / Errors |
 |--------|------|---------------|------------|---------|-------------------|
 | `POST` | `/upload` | Yes (if configured) | 3 / min | `multipart/form-data`: `file` (PDF), optional `title`, `volume`, `issue`, `date`, `skip_metadata` | `200`: `{status, job_id, task_id?, message}`<br>`400`, `401`, `413`, `429` |
+| `POST` | `/jobs/{job_id}/cancel` | Yes (if configured) | 60 / min | Optional JSON: `{"reason": "string"}` | `200`: `{job_id, status: 'cancelled', message, cancelled_at}`<br>`400` (already terminal), `401`, `404`, `429` |
 | `GET` | `/jobs` | Yes (if configured) | 60 / min | `?page=1&limit=20&status=&search=&sort_order=desc` | `200`: Paginated jobs list (`items`, `jobs`, `total`, `page`, `limit`, `total_pages`)<br>`401`, `422`, `429` |
 | `GET` | `/jobs/{job_id}` | Yes (if configured) | 60 / min | — | `200`: Detailed record with metadata and extracted markdown text<br>`401`, `404`, `429` |
 | `GET` | `/status/{job_id}` | Yes (if configured) | 60 / min | — | `200`: `{job_id, status, progress, message, markdown?, upload_time?, file_size?, processing_time?, complexity?}` (with automatic DB fallback)<br>`401`, `404`, `429` |
@@ -322,6 +375,10 @@ In accordance with [`AGENTS.md`](AGENTS.md) design standards:
 | **Exponential Backoff** | `ocr_processor.py` | Retry on Gemini 429 rate-limit: 5 s, 10 s, 20 s, 40 s, 80 s (max 5 retries) |
 | **Two-Pass Verification** | `stitcher.py::stitch_markdown()` | LLM re-checks page boundary text to fix split hyphenated words |
 | **SSE Push** | `server.py::GET /stream` + `App.tsx` | Live progress without polling; browser `EventSource` + `useRef` map prevents reconnect churn on re-render |
+| **Job Cancellation & Revocation** | `app/api/server.py::POST /jobs/{id}/cancel` | First-class endpoint revoking Celery tasks (`revoke(terminate=True)`), transitioning Redis & DB state to `cancelled` |
+| **Broadsheet Image Normalization** | `app/core/image_utils.py` | Caps broadside newspaper scans at 4096px / 36MP via Lanczos downscaling, preventing 75MB payload 503 deadlines |
+| **Atomic JSON Writing** | `app/services/ocr_processor.py` | Validates non-null JSON before writing to `.json.tmp` and atomically replacing, eliminating 0-byte cache poisoning |
+| **Honest Partial Failure** | `app/workers/celery_worker.py` | Celery chord flags incomplete extractions as `partial_failure` and lists dropped pages rather than falsely marking `completed` |
 | **TTL Cleanup** | `celery_worker.py::cleanup_old_workspaces` | Celery Beat runs at the top of every hour; deletes workspaces, PDFs, and Redis keys older than `WORKSPACE_TTL_HOURS` |
 
 ---
@@ -349,6 +406,11 @@ All configuration lives in `app/core/config.py`, loaded from `.env`.
 | `WORKSPACE_TTL_HOURS` | `24` | Hours before a job workspace is deleted by cleanup task. `0` disables cleanup |
 | `MAX_UPLOAD_MB` | `100` | Reject uploads larger than this (streamed size cap on `/upload`) |
 | `MAX_PDF_PAGES` | `500` | Reject PDFs with more pages than this before any OCR is dispatched |
+| `STREAM_BASE_BUDGET_SECONDS` | `20` | Base streaming time allowance for queue wait and Poppler PDF bursting |
+| `STREAM_PAGE_BUDGET_SECONDS` | `3` | Per-page processing allowance calibrated for Gemini 3.1 Flash Lite |
+| `STREAM_MIN_TIMEOUT_SECONDS` | `120` | Minimum client stream timeout safety floor |
+| `MAX_IMAGE_DIMENSION` | `4096` | Downscale ceiling for oversized broadside scans (preserves aspect ratio) |
+| `MAX_SAFE_PIXELS` | `36000000` | 36 Megapixel threshold above which broadside images are auto-downscaled |
 | `GEMINI_DAILY_CALL_CAP` | `2000` | Hard cap on billed Gemini calls per UTC day, shared across workers via Redis (`app/core/cost_guard.py`). `0` disables |
 | `GEMINI_RUN_CALL_CAP` | `5000` | Hard cap on billed Gemini calls per process; works without Redis (CLI batch mode). `0` disables |
 | `LOCAL_GEMMA_REVISION` | *(unset = latest)* | Pin the HuggingFace revision (commit hash) of the local Gemma model; safetensors-only loading is enforced |
@@ -361,27 +423,32 @@ All configuration lives in `app/core/config.py`, loaded from `.env`.
 ## 9. Frontend Architecture
 
 ```
-App.tsx
- ├─ useJobPersistence()          localStorage, max 50 jobs, versioned schema
- ├─ activeStreams (useRef Map)   one EventSource per active job; persists across re-renders
- │
- ├─ UploadZone                  drag-drop → handleFileSelect → MetadataModal
- ├─ MetadataModal               optional citation fields → handleProcess → POST /upload
- │
- ├─ JobCard (active)            real-time status badge + progress bar
- ├─ JobCard[] (history)         completed jobs, click opens DiffViewer
- └─ DiffViewer                  react-pdf (left) vs Markdown (right)
-                                10-dash delimiter parsing for page sync
+main.tsx
+ └─ ErrorBoundary                 catches render-time exceptions; offers 1-click "Clear Cache & Reload"
+     └─ App.tsx
+         ├─ useJobPersistence()          localStorage, max 50 jobs, schema validation + malformed ID filtering
+         ├─ activeStreams (useRef Map)   one EventSource per active job; persists across re-renders
+         │
+         ├─ UploadZone                  drag-drop → handleFileSelect → MetadataModal
+         ├─ MetadataModal               optional citation fields → handleProcess → POST /upload
+         │
+         ├─ JobCard (active)            real-time status badge, progress bar, interactive cancellation
+         ├─ JobHistory                  paginated DB history with status filters (completed, active, failed, partial_failure, cancelled)
+         └─ DiffViewer                  react-pdf (left) vs Markdown (right)
+                                        10-dash delimiter parsing for page sync
 ```
 
 **`lib/api.ts`** is the only file that talks to the backend:
 - `uploadFile()` — `POST /upload`
 - `pollJobStatus()` — `GET /status/{id}` (kept for one-off checks)
 - `subscribeToJobStatus()` — `EventSource` wrapper, returns a `() => void` cleanup
+- `cancelJob()` — `POST /jobs/{id}/cancel` (revokes background workers)
+- `fetchJobs()` / `fetchJobDetail()` — `GET /jobs`, `GET /jobs/{id}` (relational persistence)
 
-**State persistence:** `useJobPersistence` stores jobs in `localStorage` under
-`cleanocr_job_history_v1`. On load it re-attaches SSE streams to any jobs
-still in `queued` or `processing` state (page-refresh recovery).
+**State persistence & resilience:**
+1. `useJobPersistence`: stores jobs in `localStorage` under `cleanocr_job_history_v1`. On load, `loadHistory()` rigorously sanitizes stored records, filtering out malformed entries lacking valid string IDs to prevent `TypeError` crashes during render, and re-saving the sanitized list to disk.
+2. `ErrorBoundary`: root-level wrapper in `main.tsx`. If any unexpected error occurs during component rendering or lifecycle execution, instead of unmounting to a blank white screen, it displays a themed recovery UI with technical details and a 1-click "Clear Cache & Reload" button.
+3. Stream reconnect: On load, `App.tsx` re-attaches SSE streams to any jobs still in `queued` or `processing` state (page-refresh recovery).
 
 ---
 

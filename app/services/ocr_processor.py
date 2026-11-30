@@ -19,6 +19,26 @@ from app.core import prompts
 PIL.Image.MAX_IMAGE_PIXELS = config.MAX_PAGE_PIXELS
 from app.core.cost_guard import BudgetExceededError
 from app.core.secrets import redact
+from app.core.image_utils import normalize_broadsheet_image
+
+
+def write_atomic_json(output_path: str, data_str: str) -> None:
+    """
+    Atomically writes OCR JSON response to disk.
+    Prevents 0-byte corrupt files and partial writes from poisoning the cache on retry.
+    """
+    if not data_str or not isinstance(data_str, str) or len(data_str.strip()) == 0:
+        raise ValueError("Cannot write empty or null OCR response to disk")
+    
+    # Assert payload is valid JSON before touching the filesystem
+    json.loads(data_str)
+    
+    tmp_path = output_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(data_str)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, output_path)
 
 # --- CONFIGURATION ---
 # --- CONFIGURATION ---
@@ -59,8 +79,8 @@ def process_single_image(args):
     json_filename = filename.replace(os.path.splitext(filename)[1], ".json")
     json_path = os.path.join(output_folder, json_filename)
 
-    # Skip if done
-    if os.path.exists(json_path):
+    # Skip only if done and file is non-empty (never skip 0-byte corrupt files)
+    if os.path.exists(json_path) and os.path.getsize(json_path) > 0:
         return f"[{index+1}/{total_files}] Skipped {filename} (Exists)"
 
     # Adaptive Retry Loop
@@ -75,17 +95,64 @@ def process_single_image(args):
             from app.services.ocr_factory import get_provider
             provider = get_provider(config.GOOGLE_API_KEY)
 
-            response_text = provider.generate_content(
-                contents=[prompts.OCR_PROMPT, PIL.Image.open(img_path)],
-                config=types.GenerateContentConfig(
-                        temperature=0.1,
-                        response_mime_type="application/json"
-                )
+            opened_img = PIL.Image.open(img_path)
+            normalized_img = normalize_broadsheet_image(opened_img)
+            gen_config = types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
             )
 
-            # Save Output
-            with open(json_path, "w", encoding="utf-8") as f:
-                f.write(response_text)
+            from app.services.broadsheet_live import (
+                assess_scan_quality,
+                run_broadsheet_column_ocr,
+                should_escalate_to_column_crops,
+            )
+
+            detect_fn = getattr(provider, "detect_layout_info", None)
+            raw_layout = detect_fn(normalized_img) if callable(detect_fn) else None
+            layout_info = (
+                raw_layout
+                if isinstance(raw_layout, dict)
+                else {"layout_type": "single-column", "column_count": 1}
+            )
+            if should_escalate_to_column_crops(layout_info, opened_img.size):
+                response_text = run_broadsheet_column_ocr(provider, opened_img, layout_info, gen_config)
+            else:
+                try:
+                    response_text = provider.generate_content(
+                        contents=[prompts.OCR_PROMPT, normalized_img],
+                        config=gen_config,
+                    )
+                except RuntimeError as trunc_err:
+                    if layout_info.get("column_count") == 3 and (
+                        "MAX_TOKENS" in str(trunc_err) or "finish_reason" in str(trunc_err)
+                    ):
+                        response_text = run_broadsheet_column_ocr(
+                            provider, opened_img, layout_info, gen_config, truncation_fallback=True
+                        )
+                    else:
+                        raise
+                else:
+                    try:
+                        parsed_wp = json.loads(response_text)
+                        if isinstance(parsed_wp, dict) and "transcription_audit" not in parsed_wp:
+                            col_cnt = int(layout_info.get("column_count") or 1)
+                            parsed_wp["transcription_audit"] = {
+                                "strategy": "whole_page",
+                                "column_count": col_cnt,
+                                "crop_count": 1,
+                                "crop_boxes": [],
+                                "layout_type": str(layout_info.get("layout_type", "single-column")),
+                                "truncation_fallback": False,
+                                "join_warnings": [],
+                                "scan_quality": assess_scan_quality(opened_img, column_count=col_cnt),
+                            }
+                            response_text = json.dumps(parsed_wp)
+                    except (ValueError, TypeError):
+                        pass
+
+            # Save Output Atomically (validates non-null JSON before writing)
+            write_atomic_json(json_path, response_text)
 
             return f"[{index+1}/{total_files}] ✅ Success: {filename}"
 

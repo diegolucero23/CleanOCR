@@ -14,6 +14,10 @@ Analyze this document image.
    - **DO NOT** attempt to visually reproduce columns with spacing or vertical bars.
    - Use standard Markdown headers (#, ##) for titles.
    - Ignore running headers and footers (page numbers, issue titles) in the main text body.
+3. **Blank / Empty Page Protocol**:
+   - If this page is blank, has no intentional printed text body, or contains only faint bleed-through from the reverse side:
+     Set "is_blank": true and "markdown_content": "".
+   - **DO NOT** invent, hallucinate, or extrapolate names, member directories, addresses, or text from blank paper or faint bleed-through.
 
 Return strictly this JSON structure:
 {
@@ -23,6 +27,7 @@ Return strictly this JSON structure:
         "date": "string or null",
         "page_number": "string or null"
     },
+    "is_blank": false,
     "layout_type": "string",
     "markdown_content": "string"
 }
@@ -30,9 +35,10 @@ Return strictly this JSON structure:
 
 LAYOUT_PROMPT = """
 Analyze this document image.
-Determine if the layout is primarily a single column of text or multi-column (such as newspapers or double-column pages).
+Determine if the layout is primarily a single column of text, multi-column (such as newspapers or double-column pages), or mixed, and count EVERY vertical printed text column accurately (including narrow or partial edge columns; newspapers often have 4, 5, 6, or 7 columns).
 Return strictly this JSON structure:
 {
-    "layout_type": "single-column" | "multi-column"
+    "layout_type": "single-column" | "multi-column" | "mixed",
+    "column_count": 1
 }
-"""
+"""

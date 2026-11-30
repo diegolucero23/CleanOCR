@@ -33,27 +33,36 @@ class GoogleVisionProvider(OCRProvider):
         self.client = genai.Client(api_key=api_key)
 
     def generate_content(self, contents: list, config: Any) -> str:
+        from app.core.image_utils import normalize_broadsheet_image
+
         images = [c for c in contents if isinstance(c, PIL.Image.Image)]
         text_prompts = [c for c in contents if isinstance(c, str)]
         
-        if images and text_prompts and "LAYOUT DETECTION" in text_prompts[0]:
-            image = images[0]
-            layout_type = self.detect_layout_type(image)
-            
-            if layout_type == "multi-column":
-                from app.core.image_utils import add_padding
-                logger.info("Multi-column layout detected. Applying center gutter padding.")
-                image = add_padding(image)
-            else:
-                logger.info("Single-column layout detected. Skipping center gutter padding.")
-                
-            new_contents = []
+        # Always normalize oversized images to prevent 503 Deadline Expired payload failures
+        if images:
+            normalized_contents = []
             for c in contents:
                 if isinstance(c, PIL.Image.Image):
-                    new_contents.append(image)
+                    normalized_contents.append(normalize_broadsheet_image(c))
                 else:
-                    new_contents.append(c)
-            contents = new_contents
+                    normalized_contents.append(c)
+            contents = normalized_contents
+            images = [c for c in contents if isinstance(c, PIL.Image.Image)]
+
+        if images and text_prompts and "LAYOUT DETECTION" in text_prompts[0]:
+            image = images[0]
+            layout_info = self.detect_layout_info(image)
+            layout_type = layout_info.get("layout_type", "single-column")
+            column_count = layout_info.get("column_count", 1)
+
+            if layout_type == "multi-column" and column_count == 2:
+                from app.core.image_utils import add_padding
+                logger.info("2-column layout detected. Applying center gutter padding.")
+                image = add_padding(image)
+            else:
+                logger.info("Layout %s (%s cols); skipping center gutter padding.", layout_type, column_count)
+
+            contents = [image if isinstance(c, PIL.Image.Image) else c for c in contents]
 
         model_name = _active_model()
         try:
@@ -75,14 +84,12 @@ class GoogleVisionProvider(OCRProvider):
                     raise fe
             raise
 
-    def detect_layout_type(self, image: "PIL.Image.Image") -> str:
+    def detect_layout_info(self, image: "PIL.Image.Image") -> dict:
         from google.genai import types
         from app.core import prompts as app_prompts
         import json
-        
+
         layout_prompt = app_prompts.LAYOUT_PROMPT
-        # Layout detection uses a dedicated lightweight model and low media resolution
-        # to minimize auxiliary token consumption.
         model_name = getattr(app_config, "LAYOUT_MODEL_NAME", "gemini-3.1-flash-lite")
         try:
             response_text = self._call(
@@ -92,16 +99,25 @@ class GoogleVisionProvider(OCRProvider):
                     temperature=0.0,
                     response_mime_type="application/json",
                     media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,
-                )
+                ),
             )
             data = json.loads(response_text)
-            return data.get("layout_type", "single-column")
+            layout_type = data.get("layout_type", "single-column")
+            raw_cols = data.get("column_count", 2 if layout_type == "multi-column" else 1)
+            try:
+                column_count = max(1, int(raw_cols))
+            except (TypeError, ValueError):
+                column_count = 2 if layout_type == "multi-column" else 1
+            return {"layout_type": layout_type, "column_count": column_count}
         except Exception as e:
             logger.warning(
-                "Failed to detect layout type; defaulting to single-column. Error: %s",
-                e
+                "Failed to detect layout info; defaulting to single-column. Error: %s",
+                e,
             )
-            return "single-column"
+            return {"layout_type": "single-column", "column_count": 1}
+
+    def detect_layout_type(self, image: "PIL.Image.Image") -> str:
+        return self.detect_layout_info(image).get("layout_type", "single-column")
 
     def _call(self, model_name: str, contents: list, config: Any) -> str:
         # Enforce the spend caps before any billable request leaves the box.
@@ -122,5 +138,10 @@ class GoogleVisionProvider(OCRProvider):
             contents=contents,
             config=config,
         )
+        candidates = getattr(response, "candidates", None)
+        if candidates and not isinstance(candidates[0].finish_reason, type(None)):
+            reason = getattr(candidates[0].finish_reason, "name", str(candidates[0].finish_reason))
+            if reason not in ("STOP", "FinishReason.STOP") and not reason.endswith(".STOP"):
+                raise RuntimeError(f"Gemini response ended before completion ({reason})")
         return response.text
 

@@ -545,3 +545,144 @@ npm test                                                -> 16 passed
 npm run lint                                            -> 0 problems
 npm run build                                           -> built (1 chunk-size warning)
 ```
+
+---
+
+## Phase 25: Broadsheet Newspapers, Failsafe Timeouts & Quality Guardrails (2026-11-06)
+
+Verified and closed incident autopsy across **Job `06ebe4c7`** (5-column broadsheet stall) and **Job `5446a1b6`** (silent drop & stitch repeats).
+
+| Incident / Gap | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **No Job Cancellation Failsafe** | Implemented `POST /jobs/{job_id}/cancel` with Celery task revocation (`celery_app.control.revoke`), synchronous DB & Redis state transition to `cancelled`, and rejection of terminal states (HTTP 400). | `tests/test_job_cancellation_and_hardening.py::test_cancel_active_job_success`, `test_cancel_terminal_job_fails`, `test_cancel_nonexistent_job_fails` |
+| **Broadsheet 75MB Payload Timeout** | Implemented `normalize_broadsheet_image` in `image_utils.py` (capping dimensions at 4096px / 36MP via Lanczos downscaling). Removed destructive 2-column midline split `_add_padding`. | `tests/test_job_cancellation_and_hardening.py::test_normalize_broadsheet_image_oversized`, `test_normalize_broadsheet_image_standard` |
+| **0-Byte Cache Poisoning (Page 25 Drop)** | Implemented `write_atomic_json`: validates non-null string and parseable JSON before writing to `.json.tmp` and atomically replacing. Skip check updated to `os.path.getsize(json_path) > 0`. | `tests/test_job_cancellation_and_hardening.py::test_write_atomic_json_success`, `test_write_atomic_json_rejects_empty_or_invalid`, `test_ocr_skip_ignores_zero_byte_file` |
+| **Silent Page Drops Marked "Completed"** | Celery chord callback in `stitch_markdown_task` promotes incomplete jobs to honest `partial_failure` status, recording failed page count in `JobModel.error_message`. | `tests/test_job_cancellation_and_hardening.py::test_stitch_markdown_task_partial_failure`, `tests/test_ocr_page_task_contract.py` |
+| **150-Word Boundary Repeat Blocks** | Replaced 300-word duplicate blockquote injection `> **[LLM Boundary Fix]**` in `stitcher.py` with seamless hyphenation splicing. | `tests/test_job_cancellation_and_hardening.py` |
+| **Blank Page Hallucinations (Page 52)** | Updated `prompts.OCR_PROMPT` with explicit Blank Page Protocol allowing empty markdown returns on blank/bleed-through scans; `stitcher.py` annotates blank pages safely. | `app/core/prompts.py`, `app/services/stitcher.py` |
+| **Outdated 10-Minute Time Estimates** | Recalibrated `STREAM_BASE_BUDGET_SECONDS` to 20s and `STREAM_PAGE_BUDGET_SECONDS` to 3s based on measured Gemini 3.1 Flash Lite speeds (1.2–2.6s/page). Disclosed realistic duration alongside timeout. | `tests/test_job_cancellation_and_hardening.py::test_recalibrated_time_budgets`, `tests/test_ingestion_disclosure.py` |
+| **UI Interactive Cancellation & Status** | Added interactive "Cancel Job" button to `JobCard.tsx`, amber warning badge for `partial_failure`, and zinc badge for `cancelled` in `JobHistory.tsx`. | `npm --prefix frontend run build` (2205 modules compiled, 0 errors). |
+
+### Full Test Suite Results (2026-11-06)
+```text
+python -m pytest tests/                                 -> 219 passed, 57 warnings in 11.72s (100% GREEN)
+npm --prefix frontend run build                         -> built in 8.20s (0 errors)
+```
+
+---
+
+## Phase 26: Frontend Client Resilience & Blank Screen Recovery (2026-11-06)
+
+Verified and resolved the issue where `http://localhost:5173/` rendered a blank page after container restarts.
+
+| Incident / Gap | Root Cause | Architectural Fix | Test Proof |
+| :--- | :--- | :--- | :--- |
+| **Blank White Screen on `http://localhost:5173/`** | `localStorage` contained a malformed persisted job without an `id` field. `JobCard.tsx:70` called `job_id.slice(0, 8)` on `undefined`, throwing an uncaught `TypeError`. With no React ErrorBoundary, React crashed and unmounted the root `<App />`. | 1. Added schema sanitation in `useJobPersistence.ts` `loadHistory()`, filtering out jobs lacking valid IDs and re-saving cleanly.<br>2. Defensive fallbacks in `JobCard.tsx`, `JobHistory.tsx`, and `App.tsx` (`safeJobId = job_id \|\| 'unknown'`).<br>3. Built `<ErrorBoundary>` in `frontend/src/components/ErrorBoundary.tsx` wrapping root `<App />` with a 1-click "Clear Cache & Reload" recovery button. | `frontend/src/App.test.tsx` (reproduced crash then verified clean render), `frontend/src/components/ErrorBoundary.test.tsx` (verified crash recovery & storage wipe), 19/19 vitest tests passed. |
+
+### Verification Outputs
+```text
+python -m pytest tests/                                 -> 219 passed, 57 warnings in 12.24s (100% GREEN)
+npm --prefix frontend test                              -> 19 passed across 6 test files
+npm --prefix frontend run lint                          -> 0 errors, 0 warnings
+npm --prefix frontend run build                         -> built in 8.49s (0 errors)
+```
+
+---
+
+## Phase 27: Live OCR Pipeline Hardening & Offline Broadsheet Prototype (2026-11-30)
+
+Audited and verified the live pipeline hardening fixes alongside the standalone offline broadsheet prototype modules (keeping scan-specific fixtures out of the repository).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Fail-Closed PDF Render Coverage** | Added `PDFRenderCoverageError` in `app/services/pdf_converter.py` so missing, duplicate, or unexpected page PNGs fail before OCR dispatch and returned paths are sorted by page number. | `tests/test_ocr_page_task_contract.py::test_render_gap_fails_before_dispatch_and_reports_source_pages`, `tests/test_concurrency.py` |
+| **Accurate Missing Page Reporting** | Passed `expected_images` from `run_ocr_pipeline` to `stitch_markdown_task` in `app/workers/celery_worker.py` so out-of-order chunks still report exact missing `PDF pages: ...` and persist error details to DB and Redis. | `tests/test_ocr_page_task_contract.py::test_partial_success_identifies_missing_source_pages` |
+| **Partial Failure Status & SSE** | Updated `_build_status_payload` and `stream_job_status` in `app/api/server.py` to treat `partial_failure` as terminal, preserve available Markdown, and surface redacted `cache:{job_id}:error` messages. | `tests/test_partial_status.py` |
+| **Gemini Truncation Guard** | Updated `GoogleVisionProvider._call` in `app/services/google_vision.py` to raise `RuntimeError` when a candidate `finish_reason` is reported and not `STOP` (e.g., `MAX_TOKENS`). | `tests/test_google_vision.py::TestLayoutAndThinkingConfig::test_incomplete_finish_reason_fails_instead_of_returning_partial_text` |
+| **Offline Broadsheet Prototype** | Added standalone, non-integrated modules (`broadsheet_crops.py`, `broadsheet_tile_join.py`, `broadsheet_repair.py`, `broadsheet_repair_export.py`) and debug CLIs (`verify_burton_column_rules.py`, `review_broadsheet_layout.py`) documented in `ARCHITECTURE.md`. | `tests/test_broadsheet_crops.py`, `test_broadsheet_review.py`, `test_broadsheet_tile_join.py`, `test_broadsheet_repair.py`, `test_broadsheet_repair_export.py`, `test_burton_column_rules_cli.py` |
+
+### Verification Outputs (2026-11-30)
+```text
+C:/Python314/python.exe -m pytest -q tests/             -> 249 passed, 57 warnings, 19 subtests passed in 15.59s
+npm --prefix frontend test                              -> 19 passed across 6 test files
+npm --prefix frontend run lint                          -> 0 errors, 0 warnings
+npm --prefix frontend run build                         -> built in 11.48s (0 errors)
+```
+
+---
+
+## Phase 28: Broadsheet Seam Workflow — Propose -> Inspect -> Approve -> Export (2026-11-30)
+
+Built the reusable, scan-agnostic offline seam workflow replacing one-off fixture scripts, using strict TDD (`@PM` -> `@Arch` -> `@Eng` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Propose & Inspect** | `propose_seam_crops` in `app/services/broadsheet_seam_workflow.py` validates geometry specs (rectangular boxes and per-row slanted seams), enforces monotonic overlap boundaries, and emits `proposal.json` + `comparison.png`. | `tests/test_broadsheet_seam_workflow.py::test_propose_rejects_out_of_order_seam_boundaries` |
+| **Explicit Approval Gate** | `approve_proposal` binds `source_sha256` and `proposal_sha256` into `approval.json`; `export_approved_crops` fails closed on missing, false, or mismatched digests. | `tests/test_broadsheet_seam_workflow.py::test_export_fails_closed_without_valid_approval` |
+| **Native Verified Export & CLI** | `export_approved_crops` + `scripts/debug/broadsheet_seam_cli.py` write lossless native PNGs with white (`255`) outside-mask pixels and verify bit-exact pixel round-trip and shared-strip equality. | `tests/test_broadsheet_seam_workflow.py::test_propose_inspect_approve_and_export_round_trip`, `test_cli_end_to_end`, plus Nauvoo Neighbor 3/4 seam smoke test |
+
+### Verification Outputs (Phase 28)
+```text
+C:/Python314/python.exe -m pytest -q tests/test_broadsheet_seam_workflow.py -> 4 passed in 1.50s
+C:/Python314/python.exe -m pytest -q tests/                                  -> 253 passed, 57 warnings, 19 subtests passed in 15.36s
+```
+
+---
+
+## Phase 29: Live Pre-Downscale Broadsheet & 3+ Column Escalation (2026-11-30)
+
+Integrated native-resolution pre-downscale column slicing and 3+ column escalation into the live OCR pipeline using strict TDD (`@PM` -> `@Arch` -> `@Eng` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Column-Aware Routing & 3-Col Gap** | Extended `LAYOUT_PROMPT` (`app/core/prompts.py`) and `detect_layout_info` (`app/services/google_vision.py`) with `column_count`; restricted `add_padding` to `column_count == 2`; added `should_escalate_to_column_crops` in `app/services/broadsheet_live.py`. | `tests/test_broadsheet_live.py::test_escalation_policy_closes_three_column_gap` |
+| **Pre-Downscale Native Slicing & Tiling** | `slice_native_columns` detects gutters on a lightweight preview and crops the native-resolution image *before* downscaling, tiling tall columns with overlap and joining with `broadsheet_tile_join.join_tiles`. | `tests/test_broadsheet_live.py::test_detect_column_slices_preserves_native_resolution_before_downscale`, `test_ocr_processor_escalates_native_image_before_normalizing` |
+| **3-Column Truncation Fallback** | `process_single_image` (`app/services/ocr_processor.py`) automatically escalates a compact 3-column page to native column crops if the whole-page pass fails with `MAX_TOKENS` / `finish_reason`. | `tests/test_broadsheet_live.py::test_three_column_whole_page_truncation_falls_back_to_native_crops` |
+
+### Verification Outputs (Phase 29)
+```text
+C:/Python314/python.exe -m pytest -q tests/test_broadsheet_live.py -> 4 passed
+C:/Python314/python.exe -m pytest -q tests/                        -> 257 passed, 57 warnings, 19 subtests passed
+```
+
+---
+
+## Phases 30 & 31: Researcher Auditability, Native Scan Viewer & HITL Passage Review (2026-11-30)
+
+Delivered researcher-grade scan inspection, per-page transcription strategy auditing, and in-app human-in-the-loop (HITL) uncertain-passage review (`@PM` -> `@Arch` -> `@Eng` -> `@Des` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Native 1:1 Scan & Full-Res Tab** | Added `GET /jobs/{job_id}/pages/{page_num}/image` (`app/api/server.py`, `app/services/job_audit.py`) and **PDF / Native 1:1 / Full-Res** controls in `DiffViewer.tsx`. | `tests/test_researcher_audit_and_review.py::test_get_native_page_image_and_audit_trail` |
+| **Transcription Strategy Audit** | Recorded `transcription_audit` (`strategy`, `column_count`, `crop_count`, `truncation_fallback`) and exposed `GET /jobs/{job_id}/audit` + compact audit badge in `DiffViewer.tsx`. | `tests/test_researcher_audit_and_review.py::test_get_native_page_image_and_audit_trail` |
+| **HITL Passage Review UI & Export** | Added `GET /jobs/{job_id}/review`, `POST /jobs/{job_id}/review/decisions`, and `PassageReviewPanel.tsx` supporting `accept`, `reject`, `defer`, `mark_ambiguous`, and `replace_selection` with SHA-256 verification. | `tests/test_researcher_audit_and_review.py::test_hitl_review_extracts_uncertain_passages_and_saves_decisions`, `test_review_decisions_rejects_stale_review_sha` |
+
+### Verification Outputs (Phases 30 & 31)
+```text
+C:/Python314/python.exe -m pytest -q tests/             -> 260 passed, 57 warnings, 19 subtests passed
+npm --prefix frontend test                              -> 19 passed across 6 test files
+npm --prefix frontend run lint                          -> 0 errors, 0 warnings
+npm --prefix frontend run build                         -> built in 11.89s (0 errors)
+```
+
+---
+
+## Phase 32: Scan Quality Warnings, Slice Overlays & Direct Editability (2026-11-30)
+
+Closed the silent low-resolution hallucination gap surfaced on the 7-column Salt Lake Herald scan and added slice visualization + direct in-browser page editing (`@PM` -> `@Arch` -> `@Eng` -> `@Des` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Scan Quality & Auto-Flagging** | Added `assess_scan_quality` (`px_per_column < 900` / Laplacian sharpness) in `app/services/broadsheet_live.py` and auto-flagged `low_resolution`, `blurry`, and `join_warnings` in `app/services/job_audit.py`. | `tests/test_phase32_quality_slices_and_edits.py::test_assess_scan_quality_flags_low_resolution_per_column`, `test_review_auto_flags_low_res_and_direct_edits_update_reviewed_transcript` |
+| **Slice Boxes & Strategy Symbol** | Recorded `crop_boxes` in `transcription_audit`, added compressed `NC·7c·14s` / `WP·2c` provenance popover and **Slices** SVG overlay in `DiffViewer.tsx`. | `tests/test_phase32_quality_slices_and_edits.py::test_broadsheet_column_ocr_records_crop_boxes_and_scan_quality` |
+| **Direct Page Editability** | Added `POST /jobs/{job_id}/review/edits` (`apply_page_edit`) and **Edit Page** mode in `DiffViewer.tsx`. | `tests/test_phase32_quality_slices_and_edits.py::test_review_auto_flags_low_res_and_direct_edits_update_reviewed_transcript` |
+
+### Verification Outputs (Phase 32)
+```text
+C:/Python314/python.exe -m pytest -q tests/             -> 263 passed, 57 warnings, 19 subtests passed
+npm --prefix frontend test                              -> 19 passed across 6 test files
+npm --prefix frontend run lint                          -> 0 errors, 0 warnings
+npm --prefix frontend run build                         -> built in 9.97s (0 errors)
+```
+
+

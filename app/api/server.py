@@ -12,7 +12,7 @@ except ImportError:
     print("WARNING: python-magic not found. Uploads will be rejected (fail closed) until libmagic is installed.")
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Query
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pythonjsonlogger import json as jsonlogger
 from redis import Redis
@@ -108,6 +108,15 @@ def get_pdf_page_count(file_path):
     except Exception as e:
         logger.warning(f"Could not read PDF page count: {e}", extra={"file_path": file_path})
         return None
+
+def compute_expected_duration_seconds(page_count) -> int:
+    """
+    Realistic expected completion duration in seconds, calibrated for
+    Gemini 3.1 Flash Lite throughput (~2.5s/page plus 20s burst base).
+    """
+    pages = max(0, int(page_count or 0))
+    return config.STREAM_BASE_BUDGET_SECONDS + pages * config.STREAM_PAGE_BUDGET_SECONDS
+
 
 def compute_stream_timeout_seconds(page_count) -> int:
     """
@@ -347,9 +356,10 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
             response["file_size"] = db_job.file_size
             response["total_pages"] = db_job.total_pages
 
-            if db_job.status == "completed":
+            if db_job.status in ("completed", "partial_failure"):
                 response["progress"] = 100
-                response["message"] = "Processing complete."
+                response["message"] = (db_job.error_message or "Processing finished with missing pages."
+                                       if db_job.status == "partial_failure" else "Processing complete.")
                 response["processing_time"] = db_job.duration_seconds
                 response["complexity"] = db_job.complexity
                 if db_job.result and db_job.result.markdown_text:
@@ -395,9 +405,17 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
             response["progress"] = 10
             response["message"] = "Converting PDF to images..."
 
-    elif status == "completed":
+    elif status in ("completed", "partial_failure"):
         response["progress"] = 100
         response["message"] = "Processing complete."
+        if status == "partial_failure":
+            response["message"] = "Processing finished with missing pages."
+            try:
+                cached_error = redis_client.get(f"cache:{job_id}:error")
+                if cached_error:
+                    response["message"] = cached_error.decode("utf-8")
+            except Exception as exc:
+                logger.warning("Could not read partial OCR details: %s", exc)
 
         job_workspace = os.path.join(config.WORKSPACES_DIR, job_id)
         full_content_file = os.path.join(job_workspace, "output", "full_extracted_content.md")
@@ -415,7 +433,10 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
             except Exception:
                 pass
             if "markdown" not in response:
-                response["message"] = "Completed, but full_extracted_content.md not found."
+                if status == "partial_failure":
+                    response["message"] += " The Markdown output is unavailable."
+                else:
+                    response["message"] = "Completed, but full_extracted_content.md not found."
 
         try:
             upload_time_bytes = redis_client.get(f"cache:{job_id}:upload_time")
@@ -444,6 +465,12 @@ def _build_status_payload(job_id: str, db: Session = None) -> dict:
 
     elif status == "failed":
         response["message"] = "Pipeline failed or encountered an error."
+        try:
+            cached_error = redis_client.get(f"cache:{job_id}:error")
+            if cached_error:
+                response["message"] = redact(cached_error.decode("utf-8"))
+        except Exception as exc:
+            logger.warning("Could not read OCR failure details: %s", exc)
 
     return response
 
@@ -532,6 +559,166 @@ async def get_job_by_id(
     return job.to_detail_dict()
 
 
+@app.get("/jobs/{job_id}/pages/{page_num}/image", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def get_job_page_image(job_id: str, page_num: int):
+    """Serve the unretouched native-resolution rendered PNG for a job page."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import resolve_page_image_path
+
+    img_path = resolve_page_image_path(config.WORKSPACES_DIR, job_id, page_num)
+    if img_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "code": "PAGE_IMAGE_NOT_FOUND",
+                    "message": f"Native page image {page_num} was not found for job {job_id}.",
+                }
+            },
+        )
+    return FileResponse(
+        path=str(img_path),
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@app.get("/jobs/{job_id}/audit", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def get_job_audit(job_id: str):
+    """Return per-page transcription strategy audit details for a job."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import build_job_audit
+
+    return build_job_audit(config.WORKSPACES_DIR, job_id)
+
+
+@app.get("/jobs/{job_id}/review", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def get_job_review(job_id: str):
+    """Return uncertain/conflicting passages and saved HITL decisions for a job."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import build_job_review
+
+    return build_job_review(config.WORKSPACES_DIR, job_id)
+
+
+@app.post("/jobs/{job_id}/review/decisions", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def post_job_review_decisions(job_id: str, payload: dict):
+    """Validate and apply HITL passage review decisions for a job."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import apply_review_decisions
+
+    try:
+        return apply_review_decisions(config.WORKSPACES_DIR, job_id, payload)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_REVIEW_DECISIONS",
+                    "message": str(exc),
+                }
+            },
+        )
+
+
+@app.post("/jobs/{job_id}/review/edits", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def post_job_review_edits(job_id: str, payload: dict):
+    """Save a direct researcher text edit for a specific page."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import apply_page_edit
+
+    try:
+        return apply_page_edit(config.WORKSPACES_DIR, job_id, payload)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_PAGE_EDIT",
+                    "message": str(exc),
+                }
+            },
+        )
+
+
+@app.post("/jobs/{job_id}/cancel", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def cancel_job_endpoint(
+    job_id: str,
+    payload: dict = None,
+    db: Session = Depends(get_db),
+):
+    """
+    Cancel an in-flight (queued or processing) job.
+    Revokes active Celery tasks, sets Redis and DB status to 'cancelled',
+    and records cancellation timestamp and reason.
+    Returns 400 if the job is already in a terminal state (completed or failed).
+    Returns 404 if the job is not found.
+    """
+    require_valid_job_id(job_id)
+    job = db.execute(select(JobModel).where(JobModel.id == job_id)).scalar_one_or_none()
+    if not job:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "code": "JOB_NOT_FOUND",
+                    "message": f"Job {job_id} was not found in persistence records.",
+                }
+            },
+        )
+    if job.status in ("completed", "failed", "cancelled"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "JOB_ALREADY_TERMINAL",
+                    "message": f"Job {job_id} is already in terminal state '{job.status}' and cannot be cancelled.",
+                    "details": {"status": job.status},
+                }
+            },
+        )
+
+    reason = (payload or {}).get("reason", "Cancelled by user request")
+    now_ts = time.time()
+
+    # 1. Revoke Celery task
+    try:
+        from app.workers.celery_worker import celery_app
+        celery_app.control.revoke(job_id, terminate=True, signal="SIGTERM")
+    except Exception as revoke_err:
+        logger.warning("Could not revoke Celery task for job %s: %s", job_id, revoke_err, extra={"job_id": job_id})
+
+    # 2. Update Redis
+    try:
+        redis_client.set(f"cache:{job_id}:status", "cancelled")
+        redis_client.set(f"cache:{job_id}:error", f"Cancelled: {reason}")
+        redis_client.set(f"cache:{job_id}:end_time", now_ts)
+    except Exception as r_err:
+        logger.warning("Could not update Redis for cancelled job %s: %s", job_id, r_err, extra={"job_id": job_id})
+
+    # 3. Update DB
+    job.status = "cancelled"
+    job.end_time = now_ts
+    if job.upload_time:
+        job.duration_seconds = round(now_ts - job.upload_time, 2)
+    job.error_message = f"Cancelled: {reason}"
+    db.commit()
+
+    logger.info("Job %s cancelled successfully", job_id, extra={"job_id": job_id, "reason": reason})
+
+    return {
+        "job_id": job_id,
+        "status": "cancelled",
+        "message": "Job successfully cancelled. Active workers revoked.",
+        "cancelled_at": now_ts,
+        "details": {
+            "processed_pages": job.processed_pages,
+            "total_pages": job.total_pages,
+            "reason": reason,
+        },
+    }
+
+
 @app.get("/limits")
 async def get_limits():
     """
@@ -591,11 +778,12 @@ async def stream_job_status(job_id: str):
             # Emit an event only when something meaningful changed.
             # For terminal states always emit so the client can close.
             snapshot_key = (status, payload.get("progress"), payload.get("markdown") is not None)
-            if snapshot_key != last_snapshot or status in ("completed", "failed"):
+            terminal = status in ("completed", "failed", "partial_failure")
+            if snapshot_key != last_snapshot or terminal:
                 last_snapshot = snapshot_key
                 yield f"data: {json.dumps(payload)}\n\n"
 
-            if status in ("completed", "failed"):
+            if terminal:
                 break
 
             # --- Stream duration bound ---
