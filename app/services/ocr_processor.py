@@ -103,6 +103,7 @@ def process_single_image(args):
             )
 
             from app.services.broadsheet_live import (
+                assess_scan_quality,
                 run_broadsheet_column_ocr,
                 should_escalate_to_column_crops,
             )
@@ -131,6 +132,24 @@ def process_single_image(args):
                         )
                     else:
                         raise
+                else:
+                    try:
+                        parsed_wp = json.loads(response_text)
+                        if isinstance(parsed_wp, dict) and "transcription_audit" not in parsed_wp:
+                            col_cnt = int(layout_info.get("column_count") or 1)
+                            parsed_wp["transcription_audit"] = {
+                                "strategy": "whole_page",
+                                "column_count": col_cnt,
+                                "crop_count": 1,
+                                "crop_boxes": [],
+                                "layout_type": str(layout_info.get("layout_type", "single-column")),
+                                "truncation_fallback": False,
+                                "join_warnings": [],
+                                "scan_quality": assess_scan_quality(opened_img, column_count=col_cnt),
+                            }
+                            response_text = json.dumps(parsed_wp)
+                    except (ValueError, TypeError):
+                        pass
 
             # Save Output Atomically (validates non-null JSON before writing)
             write_atomic_json(json_path, response_text)

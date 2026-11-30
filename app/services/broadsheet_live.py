@@ -5,6 +5,7 @@ import json
 import logging
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -14,6 +15,50 @@ from app.services.broadsheet_tile_join import TileText, join_tiles
 
 
 logger = logging.getLogger(__name__)
+
+MIN_PX_PER_COLUMN = 900
+MIN_LAPLACIAN_SHARPNESS = 80.0
+
+
+def assess_scan_quality(image: Image.Image, column_count: int = 1) -> dict[str, Any]:
+    """Assess whether native scan resolution per column and sharpness are sufficient for dense OCR."""
+    cols = max(1, int(column_count or 1))
+    w, h = image.size
+    px_per_col = round(w / cols)
+
+    preview_max = 1600
+    scale = min(1.0, preview_max / max(1, max(w, h)))
+    pw = max(1, int(round(w * scale)))
+    ph = max(1, int(round(h * scale)))
+    gray = np.asarray(image.resize((pw, ph), Image.Resampling.BILINEAR).convert("L"), dtype=np.uint8)
+    sharpness = round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 2)
+
+    if px_per_col < MIN_PX_PER_COLUMN:
+        return {
+            "status": "low_resolution",
+            "px_per_column": px_per_col,
+            "sharpness_score": sharpness,
+            "warning": (
+                f"Low resolution per column ({px_per_col} px/col < {MIN_PX_PER_COLUMN} px/col). "
+                "Dense text may be garbled or hallucinated; verify carefully against the scan."
+            ),
+        }
+    if sharpness < MIN_LAPLACIAN_SHARPNESS:
+        return {
+            "status": "blurry",
+            "px_per_column": px_per_col,
+            "sharpness_score": sharpness,
+            "warning": (
+                f"Low scan sharpness detected (score {sharpness} < {MIN_LAPLACIAN_SHARPNESS}). "
+                "Blurry print may cause OCR substitutions or hallucinations."
+            ),
+        }
+    return {
+        "status": "good",
+        "px_per_column": px_per_col,
+        "sharpness_score": sharpness,
+        "warning": None,
+    }
 
 
 @dataclass(frozen=True)
@@ -53,22 +98,36 @@ def _detect_gutter_cuts(image: Image.Image, expected_columns: int) -> list[int]:
     ph = max(1, int(round(h * scale)))
     gray = np.asarray(image.resize((pw, ph), Image.Resampling.BILINEAR).convert("L"), dtype=np.float32)
 
-    # Dark ink intensity per column, ignoring top/bottom 5% margins (running heads/footers).
-    y_top = int(ph * 0.05)
-    y_bot = max(y_top + 1, int(ph * 0.95))
-    ink = (255.0 - gray[y_top:y_bot, :]).mean(axis=0)
+    # Ignore top/bottom 12% (masthead/headers/footers) when locating body column gutters.
+    y_top = int(ph * 0.12)
+    y_bot = max(y_top + 1, int(ph * 0.88))
+    body = gray[y_top:y_bot, :]
 
-    col_w = pw / expected_columns
-    search_half = max(4, int(round(col_w * 0.15)))
+    # Find the paper sheet x-bounds by excluding dark photographic borders (median < 90).
+    col_median = np.median(body, axis=0)
+    paper_cols = np.where(col_median >= 90.0)[0]
+    if paper_cols.size >= pw // 3:
+        px0, px1 = int(paper_cols[0]), int(paper_cols[-1]) + 1
+    else:
+        px0, px1 = 0, pw
+
+    # Text activity = horizontal edge energy (printed glyphs have strong local contrast;
+    # blank paper gutters and uniform borders do not).
+    gx = np.abs(np.diff(body, axis=1, prepend=body[:, :1]))
+    activity = gx.mean(axis=0)
+
+    span = px1 - px0
+    col_w = span / expected_columns
+    search_half = max(4, int(round(col_w * 0.22)))
     cuts = [0]
     for idx in range(1, expected_columns):
-        ideal = int(round(idx * col_w))
+        ideal = int(round(px0 + idx * col_w))
         lo = max(cuts[-1] + 8, ideal - search_half)
-        hi = min(pw - 8, ideal + search_half)
+        hi = min(px1 - 8, ideal + search_half)
         if lo >= hi:
             cut_preview = ideal
         else:
-            cut_preview = lo + int(np.argmin(ink[lo : hi + 1]))
+            cut_preview = lo + int(np.argmin(activity[lo : hi + 1]))
         cuts.append(cut_preview)
     cuts.append(pw)
 
@@ -153,6 +212,7 @@ def run_broadsheet_column_ocr(
 
     merged_metadata: dict[str, Any] = {"volume": None, "issue": None, "date": None, "page_number": None}
     column_texts: list[str] = []
+    join_warnings: list[dict[str, Any]] = []
     any_non_blank = False
 
     for col_idx in sorted(by_col):
@@ -182,11 +242,26 @@ def run_broadsheet_column_ocr(
             acc = tile_texts[0]
             for nxt in tile_texts[1:]:
                 joined = join_tiles(acc, nxt)
+                if joined.status != "joined":
+                    left_tail = "\n".join(acc.text.splitlines()[-8:]).strip()
+                    right_head = "\n".join(nxt.text.splitlines()[:8]).strip()
+                    join_warnings.append(
+                        {
+                            "region": acc.region_id,
+                            "from_tile": acc.index,
+                            "to_tile": nxt.index,
+                            "reason": joined.reason,
+                            "left_tail": left_tail,
+                            "right_head": right_head,
+                        }
+                    )
                 merged_text = joined.text if joined.status == "joined" and joined.text is not None else f"{acc.text}\n{nxt.text}"
                 acc = TileText(acc.region_id, nxt.index, acc.top, nxt.bottom, merged_text)
             col_md = acc.text
         if col_md:
             column_texts.append(col_md)
+
+    scan_quality = assess_scan_quality(opened_img, column_count=cols)
 
     return json.dumps(
         {
@@ -199,8 +274,11 @@ def run_broadsheet_column_ocr(
                 "strategy": "native_column_crops",
                 "column_count": cols,
                 "crop_count": len(crops),
+                "crop_boxes": [list(c.native_box) for c in crops],
                 "layout_type": str(layout_info.get("layout_type", "multi-column")),
                 "truncation_fallback": truncation_fallback,
+                "join_warnings": join_warnings,
+                "scan_quality": scan_quality,
             },
             "markdown_content": "\n\n".join(column_texts),
         }

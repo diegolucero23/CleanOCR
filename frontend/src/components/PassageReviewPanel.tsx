@@ -242,20 +242,30 @@ export function PassageReviewPanel({
                             <div className="flex flex-wrap gap-2 pt-1">
                                 {(['accept', 'reject', 'defer', 'mark_ambiguous', 'replace_selection'] as DecisionChoice[])
                                     .filter((opt) => opt !== 'accept' || Boolean(prop.candidate))
-                                    .map((opt) => (
-                                        <button
-                                            key={opt}
-                                            type="button"
-                                            onClick={() => setDecisions((d) => ({ ...d, [prop.id]: opt }))}
-                                            className={`px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors ${
-                                                choice === opt
-                                                    ? 'bg-primary text-primary-foreground border-primary'
-                                                    : 'bg-card hover:bg-muted'
-                                            }`}
-                                        >
-                                            {opt.replace('_', ' ')}
-                                        </button>
-                                    ))}
+                                    .map((opt) => {
+                                        const labels: Record<DecisionChoice, { text: string; hint: string }> = {
+                                            accept: { text: 'Accept candidate', hint: 'Replace OCR text with candidate reading' },
+                                            reject: { text: 'Keep OCR as-is', hint: 'Dismiss this flag and keep the current OCR text' },
+                                            defer: { text: 'Defer', hint: 'Leave unresolved for later review' },
+                                            mark_ambiguous: { text: 'Mark [unclear]', hint: 'Insert [unclear] marker and scholarly footnote' },
+                                            replace_selection: { text: 'Edit wording', hint: 'Replace specific words in this passage' },
+                                        };
+                                        return (
+                                            <button
+                                                key={opt}
+                                                type="button"
+                                                title={labels[opt].hint}
+                                                onClick={() => setDecisions((d) => ({ ...d, [prop.id]: opt }))}
+                                                className={`px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors ${
+                                                    choice === opt
+                                                        ? 'bg-primary text-primary-foreground border-primary'
+                                                        : 'bg-card hover:bg-muted'
+                                                }`}
+                                            >
+                                                {labels[opt].text}
+                                            </button>
+                                        );
+                                    })}
                             </div>
 
                             {choice === 'mark_ambiguous' && (

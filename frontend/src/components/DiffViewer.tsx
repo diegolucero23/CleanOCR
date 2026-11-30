@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef, type MouseEventHandler, type ReactNode } from 'react';
-import { Maximize2, Minimize2, Download, ChevronLeft, ChevronRight, Loader2, ClipboardCopy, FileJson, X, ExternalLink, Eye } from 'lucide-react';
+import { Maximize2, Minimize2, Download, ChevronLeft, ChevronRight, Loader2, ClipboardCopy, FileJson, X, ExternalLink, Eye, AlertTriangle, Grid, Pencil, Save } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { Document, Page, pdfjs } from 'react-pdf';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
@@ -8,6 +8,7 @@ import {
     fetchJobAudit,
     fetchJobReview,
     getPageImageUrl,
+    submitPageEdit,
     type JobReviewResponse,
     type PageAuditEntry,
 } from '../lib/api';
@@ -85,6 +86,12 @@ export function DiffViewer({ job_id, markdown, file_size, processing_time, compl
     // Feature: Page Sync & Audit / Passage Review
     const [rightTab, setRightTab] = useState<'sync' | 'full' | 'audit'>('sync');
     const [scanMode, setScanMode] = useState<'pdf' | 'native'>('pdf');
+    const [showSlices, setShowSlices] = useState(false);
+    const [showStrategyDetails, setShowStrategyDetails] = useState(false);
+    const [isEditingPage, setIsEditingPage] = useState(false);
+    const [draftPageText, setDraftPageText] = useState('');
+    const [savingEdit, setSavingEdit] = useState(false);
+    const [editFeedback, setEditFeedback] = useState<string | null>(null);
     const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
     const [isDragging, setIsDragging] = useState(false);
     const viewerRef = useRef<HTMLDivElement | null>(null);
@@ -271,15 +278,43 @@ export function DiffViewer({ job_id, markdown, file_size, processing_time, compl
                     </div>
 
                     {currentAudit && (
-                        <span
-                            className="hidden xl:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono bg-secondary text-secondary-foreground border"
-                            title={`Layout: ${currentAudit.layout_type}`}
-                        >
-                            {currentAudit.strategy === 'native_column_crops'
-                                ? `Native Crops · ${currentAudit.column_count} cols (${currentAudit.crop_count} slices)`
-                                : `Whole Page · ${currentAudit.column_count} col${currentAudit.column_count > 1 ? 's' : ''}`}
-                            {currentAudit.truncation_fallback ? ' · Fallback' : ''}
-                        </span>
+                        <div className="relative">
+                            <button
+                                type="button"
+                                onClick={() => setShowStrategyDetails((v) => !v)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono bg-secondary text-secondary-foreground border hover:bg-muted transition-colors"
+                                title="Click to inspect how this page was transcribed"
+                            >
+                                <span>
+                                    {currentAudit.strategy === 'native_column_crops'
+                                        ? `NC·${currentAudit.column_count}c·${currentAudit.crop_count}s`
+                                        : `WP·${currentAudit.column_count}c`}
+                                </span>
+                                {currentAudit.truncation_fallback && <span className="text-amber-600">·FB</span>}
+                                {currentAudit.scan_quality && currentAudit.scan_quality.status !== 'good' && (
+                                    <AlertTriangle className="w-3 h-3 text-amber-500" />
+                                )}
+                            </button>
+                            {showStrategyDetails && (
+                                <div className="absolute left-0 top-full mt-1.5 z-30 w-72 rounded-lg border bg-popover p-3 shadow-xl text-xs space-y-1.5">
+                                    <div className="font-semibold text-foreground">Transcription Provenance (Page {pageNumber})</div>
+                                    <div className="text-muted-foreground font-mono">
+                                        Strategy: {currentAudit.strategy === 'native_column_crops' ? 'Native Column Crops' : 'Whole Page'}
+                                    </div>
+                                    <div className="text-muted-foreground font-mono">
+                                        Layout: {currentAudit.layout_type} · {currentAudit.column_count} col(s) · {currentAudit.crop_count} slice(s)
+                                    </div>
+                                    {currentAudit.scan_quality && (
+                                        <div className="text-muted-foreground font-mono">
+                                            Quality: {currentAudit.scan_quality.status} ({currentAudit.scan_quality.px_per_column} px/col, sharpness {currentAudit.scan_quality.sharpness_score})
+                                        </div>
+                                    )}
+                                    {currentAudit.truncation_fallback && (
+                                        <div className="text-amber-600 font-medium">3-col truncation fallback triggered</div>
+                                    )}
+                                </div>
+                            )}
+                        </div>
                     )}
                 </div>
 
@@ -329,6 +364,16 @@ export function DiffViewer({ job_id, markdown, file_size, processing_time, compl
                 </div>
             </div>
 
+            {currentAudit?.scan_quality && currentAudit.scan_quality.status !== 'good' && (
+                <div className="mx-3 sm:mx-4 mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-500" />
+                    <span>
+                        <strong>Scan Quality Warning (Page {pageNumber}):</strong>{' '}
+                        {currentAudit.scan_quality.warning || 'Low scan resolution or sharpness may cause OCR hallucinations.'}
+                    </span>
+                </div>
+            )}
+
             {/* Split View */}
             <div className="flex-1 flex flex-col md:flex-row gap-3 sm:gap-4 p-3 sm:p-4 min-h-0 overflow-y-auto md:overflow-hidden">
 
@@ -350,6 +395,15 @@ export function DiffViewer({ job_id, markdown, file_size, processing_time, compl
                             >
                                 <Eye className="w-3 h-3" /> Native 1:1
                             </button>
+                            {scanMode === 'native' && (currentAudit?.crop_boxes?.length ?? 0) > 0 && (
+                                <button
+                                    onClick={() => setShowSlices((s) => !s)}
+                                    className={`px-2 py-1 rounded font-medium flex items-center gap-1 ${showSlices ? 'bg-amber-600 text-white' : 'hover:bg-muted text-muted-foreground'}`}
+                                    title="Toggle native column/tile slice overlay"
+                                >
+                                    <Grid className="w-3 h-3" /> Slices
+                                </button>
+                            )}
                             <a
                                 href={nativeImageUrl}
                                 target="_blank"
@@ -424,21 +478,62 @@ export function DiffViewer({ job_id, markdown, file_size, processing_time, compl
                         className={`flex-1 overflow-auto flex items-start justify-start bg-zinc-900/5 p-3 select-none ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
                     >
                         {scanMode === 'native' && nativeImageUrl ? (
-                            <img
-                                src={nativeImageUrl}
-                                alt={`Native scan page ${pageNumber}`}
-                                draggable={false}
-                                onLoad={(e) => {
-                                    const img = e.currentTarget;
-                                    setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
-                                }}
+                            <div
+                                className="relative mx-auto"
                                 style={
                                     naturalSize
                                         ? { width: `${Math.round(naturalSize.width * scale)}px`, height: `${Math.round(naturalSize.height * scale)}px` }
                                         : undefined
                                 }
-                                className="max-w-none shadow-xl mx-auto"
-                            />
+                            >
+                                <img
+                                    src={nativeImageUrl}
+                                    alt={`Native scan page ${pageNumber}`}
+                                    draggable={false}
+                                    onLoad={(e) => {
+                                        const img = e.currentTarget;
+                                        setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+                                    }}
+                                    style={
+                                        naturalSize
+                                            ? { width: `${Math.round(naturalSize.width * scale)}px`, height: `${Math.round(naturalSize.height * scale)}px` }
+                                            : undefined
+                                    }
+                                    className="max-w-none shadow-xl block"
+                                />
+                                {showSlices && naturalSize && (currentAudit?.crop_boxes?.length ?? 0) > 0 && (
+                                    <svg
+                                        viewBox={`0 0 ${naturalSize.width} ${naturalSize.height}`}
+                                        className="absolute inset-0 w-full h-full pointer-events-none"
+                                    >
+                                        {currentAudit!.crop_boxes!.map((box, idx) => {
+                                            const [x0, y0, x1, y1] = box;
+                                            return (
+                                                <g key={idx}>
+                                                    <rect
+                                                        x={x0}
+                                                        y={y0}
+                                                        width={Math.max(1, x1 - x0)}
+                                                        height={Math.max(1, y1 - y0)}
+                                                        fill="rgba(217, 119, 6, 0.08)"
+                                                        stroke="#d97706"
+                                                        strokeWidth={Math.max(4, Math.round(naturalSize.width / 400))}
+                                                    />
+                                                    <text
+                                                        x={x0 + 18}
+                                                        y={y0 + 48}
+                                                        fill="#d97706"
+                                                        fontSize={Math.max(24, Math.round(naturalSize.width / 80))}
+                                                        fontWeight="bold"
+                                                    >
+                                                        S{idx + 1}
+                                                    </text>
+                                                </g>
+                                            );
+                                        })}
+                                    </svg>
+                                )}
+                            </div>
                         ) : pdfUrl ? (
                             <Document
                                 file={pdfUrl}
@@ -485,12 +580,80 @@ export function DiffViewer({ job_id, markdown, file_size, processing_time, compl
                                 setScanMode('native');
                             }}
                         />
+                    ) : rightTab === 'sync' ? (
+                        <div className="flex flex-col h-full">
+                            {job_id && (
+                                <div className="flex items-center justify-between gap-2 px-4 py-2 border-b bg-muted/20 text-xs">
+                                    <span className="text-muted-foreground font-mono">Page {pageNumber} Transcript</span>
+                                    <div className="flex items-center gap-2">
+                                        {editFeedback && (
+                                            <span className="text-emerald-600 dark:text-emerald-400">{editFeedback}</span>
+                                        )}
+                                        {isEditingPage ? (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setIsEditingPage(false)}
+                                                    className="px-2.5 py-1 rounded border hover:bg-muted"
+                                                >
+                                                    Cancel
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={savingEdit}
+                                                    onClick={async () => {
+                                                        setSavingEdit(true);
+                                                        setEditFeedback(null);
+                                                        try {
+                                                            await submitPageEdit(job_id, {
+                                                                page: pageNumber,
+                                                                markdown: draftPageText,
+                                                            });
+                                                            setPageMap((prev) => ({ ...prev, [pageNumber]: draftPageText }));
+                                                            setIsEditingPage(false);
+                                                            setEditFeedback('Saved to reviewed transcript');
+                                                        } catch (err) {
+                                                            setEditFeedback(err instanceof Error ? err.message : 'Save failed');
+                                                        } finally {
+                                                            setSavingEdit(false);
+                                                        }
+                                                    }}
+                                                    className="px-2.5 py-1 rounded bg-primary text-primary-foreground font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                                                >
+                                                    <Save className="w-3 h-3" /> Save Edit
+                                                </button>
+                                            </>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setDraftPageText(pageMap[pageNumber] || '');
+                                                    setEditFeedback(null);
+                                                    setIsEditingPage(true);
+                                                }}
+                                                className="px-2.5 py-1 rounded border hover:bg-muted inline-flex items-center gap-1"
+                                            >
+                                                <Pencil className="w-3 h-3" /> Edit Page
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
+                            {isEditingPage ? (
+                                <textarea
+                                    value={draftPageText}
+                                    onChange={(e) => setDraftPageText(e.target.value)}
+                                    className="flex-1 w-full p-6 text-sm font-mono bg-background text-foreground leading-relaxed resize-none focus:outline-none"
+                                />
+                            ) : (
+                                <pre className="p-6 text-sm font-mono whitespace-pre-wrap text-foreground leading-relaxed flex-1 overflow-auto">
+                                    {pageMap[pageNumber] || `[No parsed content found for Page ${pageNumber}]`}
+                                </pre>
+                            )}
+                        </div>
                     ) : (
                         <pre className="p-6 text-sm font-mono whitespace-pre-wrap text-foreground leading-relaxed">
-                            {rightTab === 'sync'
-                                ? (pageMap[pageNumber] || `[No parsed content found for Page ${pageNumber}]`)
-                                : (markdown || "No content extracted.")
-                            }
+                            {markdown || "No content extracted."}
                         </pre>
                     )}
                 </div>

@@ -71,8 +71,11 @@ def build_job_audit(workspaces_dir: str | Path, job_id: str) -> dict[str, Any]:
                     "strategy": strategy,
                     "column_count": int(audit.get("column_count") or data.get("column_count") or 1),
                     "crop_count": int(audit.get("crop_count") or (1 if strategy == "whole_page" else 0)),
+                    "crop_boxes": audit.get("crop_boxes") or [],
                     "layout_type": str(audit.get("layout_type") or data.get("layout_type") or "single-column"),
                     "truncation_fallback": bool(audit.get("truncation_fallback", False)),
+                    "join_warnings": audit.get("join_warnings") or [],
+                    "scan_quality": audit.get("scan_quality"),
                     "is_blank": bool(data.get("is_blank", False)),
                     "word_count": len(text.split()),
                     "quality_warning": data.get("quality_warning"),
@@ -134,6 +137,54 @@ def _extract_uncertain_proposals(workspaces_dir: str | Path, job_id: str) -> lis
                     "image_url": f"/jobs/{job_id}/pages/{page_num}/image",
                 }
             )
+        audit = data.get("transcription_audit") or {}
+        sq = audit.get("scan_quality") or {}
+        if isinstance(sq, dict) and sq.get("status") in ("low_resolution", "blurry"):
+            proposals.append(
+                {
+                    "id": f"p{page_num}-quality-{sq['status']}",
+                    "page": page_num,
+                    "title": f"Page {page_num} — {sq['status'].replace('_', ' ')} scan warning",
+                    "source_text": text[:300].strip(),
+                    "candidate": None,
+                    "reason": str(sq.get("warning") or "Low scan quality detected."),
+                    "image_url": f"/jobs/{job_id}/pages/{page_num}/image",
+                }
+            )
+        for j_idx, jw in enumerate(audit.get("join_warnings") or [], 1):
+            if isinstance(jw, dict):
+                region = jw.get("region", "column")
+                from_t = jw.get("from_tile", "?")
+                to_t = jw.get("to_tile", "?")
+                left_tail = str(jw.get("left_tail") or "").strip()
+                right_head = str(jw.get("right_head") or "").strip()
+                seam_snippet = f"[End of {region} tile {from_t}]\n{left_tail}\n\n[Start of {region} tile {to_t}]\n{right_head}".strip()
+                proposals.append(
+                    {
+                        "id": f"p{page_num}-join-{j_idx}",
+                        "page": page_num,
+                        "title": f"Page {page_num} — {region} tile {from_t}→{to_t} seam",
+                        "source_text": seam_snippet or text[:300].strip(),
+                        "candidate": None,
+                        "reason": (
+                            f"Automatic tile stitching found {jw.get('reason', 'no exact overlap')} between "
+                            f"tile {from_t} and tile {to_t}. Check the seam below for any duplicated or clipped lines."
+                        ),
+                        "image_url": f"/jobs/{job_id}/pages/{page_num}/image",
+                    }
+                )
+            else:
+                proposals.append(
+                    {
+                        "id": f"p{page_num}-join-{j_idx}",
+                        "page": page_num,
+                        "title": f"Page {page_num} — tile boundary needs review",
+                        "source_text": text[:300].strip(),
+                        "candidate": None,
+                        "reason": str(jw),
+                        "image_url": f"/jobs/{job_id}/pages/{page_num}/image",
+                    }
+                )
     return proposals
 
 
@@ -251,4 +302,62 @@ def apply_review_decisions(workspaces_dir: str | Path, job_id: str, payload: dic
         "job_id": job_id,
         "decision_count": len(decisions),
         "reviewed_markdown": transcript,
+    }
+
+
+def apply_page_edit(workspaces_dir: str | Path, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Save a direct researcher edit for a specific page into reviewed_transcript.md."""
+    page_num = payload.get("page")
+    markdown = payload.get("markdown")
+    editor = str(payload.get("editor") or "researcher").strip() or "researcher"
+    if type(page_num) is not int or page_num < 1:
+        raise ValueError("page must be an integer >= 1")
+    if not isinstance(markdown, str):
+        raise ValueError("markdown must be a string")
+
+    ws = Path(workspaces_dir) / job_id
+    out_dir = ws / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    reviewed_path = out_dir / "reviewed_transcript.md"
+    base_path = out_dir / "full_extracted_content.md"
+
+    existing = (
+        reviewed_path.read_text(encoding="utf-8")
+        if reviewed_path.is_file()
+        else (base_path.read_text(encoding="utf-8") if base_path.is_file() else "")
+    )
+    marker = f"<!-- Page {page_num} -->"
+    replacement_block = f"{marker}\n{markdown.strip()}\n"
+    pattern = re.compile(rf"<!-- Page {page_num} -->[\s\S]*?(?=<!-- Page \d+ -->|\Z)")
+    if pattern.search(existing):
+        updated = pattern.sub(replacement_block + "\n", existing, count=1).rstrip() + "\n"
+    else:
+        updated = (existing.rstrip() + "\n\n" + replacement_block).lstrip()
+
+    reviewed_path.write_text(updated, encoding="utf-8")
+
+    edits_path = ws / "review_edits.json"
+    history: list[dict[str, Any]] = []
+    if edits_path.is_file():
+        try:
+            loaded = json.loads(edits_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                history = loaded
+        except (OSError, json.JSONDecodeError):
+            history = []
+    history.append(
+        {
+            "page": page_num,
+            "editor": editor,
+            "edited_at": datetime.now(timezone.utc).isoformat(),
+            "chars": len(markdown),
+        }
+    )
+    edits_path.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+    logger.info("Saved direct page %d edit by %s for job %s", page_num, editor, job_id)
+    return {
+        "status": "saved",
+        "job_id": job_id,
+        "page": page_num,
+        "reviewed_markdown": updated,
     }

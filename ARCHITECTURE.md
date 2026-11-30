@@ -57,7 +57,9 @@ From the repository root, run `python -m app.services.broadsheet_repair_export <
 - `GET /jobs/{job_id}/pages/{page_num}/image`: serves the unretouched native-resolution rendered PNG (`workspaces/{job_id}/images/page_XXX.png`).
 - `GET /jobs/{job_id}/audit`: returns per-page transcription strategy metadata (`whole_page` vs. `native_column_crops`, `column_count`, `crop_count`, `layout_type`, `truncation_fallback`).
 - `GET /jobs/{job_id}/review` & `POST /jobs/{job_id}/review/decisions`: extracts uncertain/flagged passages (`[?]`, `[illegible]`, `[unclear]`, `quality_warning`, or `review_proposals.json`) and applies SHA-256-bound scholarly decisions (`accept`, `reject`, `defer`, `mark_ambiguous`, `replace_selection`) to `review_decisions.json` and `output/reviewed_transcript.md`.
-- `DiffViewer.tsx` + `PassageReviewPanel.tsx` provide a **PDF / Native 1:1** scan toggle, **Full-Res** new-tab link, per-page strategy badge, and the **Passage Audit** tab.
+- `POST /jobs/{job_id}/review/edits`: saves direct per-page researcher edits into `output/reviewed_transcript.md` and `review_edits.json`.
+- `transcription_audit` now also records `crop_boxes`, `join_warnings`, and `scan_quality` (`px_per_column` + Laplacian sharpness; auto-flagged in `GET /jobs/{job_id}/review`).
+- `DiffViewer.tsx` + `PassageReviewPanel.tsx` provide a **PDF / Native 1:1** scan toggle, **Slices** SVG overlay, **Full-Res** new-tab link, compressed strategy badge (`NC·7c·14s` / `WP·2c`) with provenance popover, scan-quality warning banner, **Edit Page** mode, and the **Passage Audit** tab.
 
 ### Partial OCR results
 

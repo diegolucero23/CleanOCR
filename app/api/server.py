@@ -621,6 +621,26 @@ async def post_job_review_decisions(job_id: str, payload: dict):
         )
 
 
+@app.post("/jobs/{job_id}/review/edits", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
+async def post_job_review_edits(job_id: str, payload: dict):
+    """Save a direct researcher text edit for a specific page."""
+    require_valid_job_id(job_id)
+    from app.services.job_audit import apply_page_edit
+
+    try:
+        return apply_page_edit(config.WORKSPACES_DIR, job_id, payload)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_PAGE_EDIT",
+                    "message": str(exc),
+                }
+            },
+        )
+
+
 @app.post("/jobs/{job_id}/cancel", dependencies=[Depends(verify_api_key), Depends(rate_limit_status)])
 async def cancel_job_endpoint(
     job_id: str,

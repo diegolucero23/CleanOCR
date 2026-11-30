@@ -291,13 +291,23 @@ export const cancelJob = async (
     return response.data;
 };
 
+export interface ScanQualityInfo {
+    status: 'good' | 'low_resolution' | 'blurry' | string;
+    px_per_column: number;
+    sharpness_score: number;
+    warning?: string | null;
+}
+
 export interface PageAuditEntry {
     page: number;
     strategy: string;
     column_count: number;
     crop_count: number;
+    crop_boxes?: number[][];
     layout_type: string;
     truncation_fallback: boolean;
+    join_warnings?: string[];
+    scan_quality?: ScanQualityInfo | null;
     is_blank: boolean;
     word_count: number;
     quality_warning?: string | null;
@@ -354,5 +364,13 @@ export const submitReviewDecisions = async (
     }
 ): Promise<{ status: string; job_id: string; decision_count: number; reviewed_markdown: string }> => {
     const response = await API.post(`/jobs/${jobId}/review/decisions`, payload);
+    return response.data;
+};
+
+export const submitPageEdit = async (
+    jobId: string,
+    payload: { page: number; markdown: string; editor?: string }
+): Promise<{ status: string; job_id: string; page: number; reviewed_markdown: string }> => {
+    const response = await API.post(`/jobs/${jobId}/review/edits`, payload);
     return response.data;
 };

@@ -72,22 +72,41 @@ function App() {
             if (result.status === 'stream_timeout') {
               timedOutStreams.current.add(job.id);
               activeStreams.current.delete(job.id);
-              pollJobStatus(job.id)
-                .then((latest) => {
-                  const stillRunning = ['queued', 'processing'].includes(latest.status);
-                  addOrUpdateJob({
-                    ...job,
-                    status: latest.status as JobStatus,
-                    progress: latest.progress || job.progress,
-                    resultMessage: stillRunning
-                      ? 'Live view expired — the job is still running in the background. Refresh the page to check on it.'
-                      : latest.message,
-                    markdown: latest.markdown,
-                    processing_time: latest.processing_time,
-                    complexity: latest.complexity,
+
+              const pollOnce = () =>
+                pollJobStatus(job.id)
+                  .then((latest) => {
+                    const stillRunning = ['queued', 'processing'].includes(latest.status);
+                    addOrUpdateJob({
+                      ...job,
+                      status: latest.status as JobStatus,
+                      progress: latest.progress || job.progress,
+                      resultMessage: stillRunning
+                        ? 'Working hard in the background (multi-column or large scan) — checking progress automatically...'
+                        : latest.message,
+                      markdown: latest.markdown,
+                      processing_time: latest.processing_time,
+                      complexity: latest.complexity,
+                    });
+                    if (!stillRunning) {
+                      setHistoryRefreshKey((k) => k + 1);
+                      return true;
+                    }
+                    return false;
+                  })
+                  .catch((e) => {
+                    console.warn(`Post-timeout status poll failed for ${job.id}`, e);
+                    return false;
                   });
-                })
-                .catch((e) => console.warn(`Post-timeout status poll failed for ${job.id}`, e));
+
+              void pollOnce().then((done) => {
+                if (done) return;
+                const timer = window.setInterval(() => {
+                  void pollOnce().then((finished) => {
+                    if (finished) window.clearInterval(timer);
+                  });
+                }, 3000);
+              });
               return;
             }
             addOrUpdateJob({

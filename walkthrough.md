@@ -665,4 +665,24 @@ npm --prefix frontend run lint                          -> 0 errors, 0 warnings
 npm --prefix frontend run build                         -> built in 11.89s (0 errors)
 ```
 
+---
+
+## Phase 32: Scan Quality Warnings, Slice Overlays & Direct Editability (2026-11-30)
+
+Closed the silent low-resolution hallucination gap surfaced on the 7-column Salt Lake Herald scan and added slice visualization + direct in-browser page editing (`@PM` -> `@Arch` -> `@Eng` -> `@Des` -> `@QA`).
+
+| Area | Architectural Fix | Test Proof |
+| :--- | :--- | :--- |
+| **Scan Quality & Auto-Flagging** | Added `assess_scan_quality` (`px_per_column < 900` / Laplacian sharpness) in `app/services/broadsheet_live.py` and auto-flagged `low_resolution`, `blurry`, and `join_warnings` in `app/services/job_audit.py`. | `tests/test_phase32_quality_slices_and_edits.py::test_assess_scan_quality_flags_low_resolution_per_column`, `test_review_auto_flags_low_res_and_direct_edits_update_reviewed_transcript` |
+| **Slice Boxes & Strategy Symbol** | Recorded `crop_boxes` in `transcription_audit`, added compressed `NC·7c·14s` / `WP·2c` provenance popover and **Slices** SVG overlay in `DiffViewer.tsx`. | `tests/test_phase32_quality_slices_and_edits.py::test_broadsheet_column_ocr_records_crop_boxes_and_scan_quality` |
+| **Direct Page Editability** | Added `POST /jobs/{job_id}/review/edits` (`apply_page_edit`) and **Edit Page** mode in `DiffViewer.tsx`. | `tests/test_phase32_quality_slices_and_edits.py::test_review_auto_flags_low_res_and_direct_edits_update_reviewed_transcript` |
+
+### Verification Outputs (Phase 32)
+```text
+C:/Python314/python.exe -m pytest -q tests/             -> 263 passed, 57 warnings, 19 subtests passed
+npm --prefix frontend test                              -> 19 passed across 6 test files
+npm --prefix frontend run lint                          -> 0 errors, 0 warnings
+npm --prefix frontend run build                         -> built in 9.97s (0 errors)
+```
+
 

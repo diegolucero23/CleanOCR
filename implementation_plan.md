@@ -343,3 +343,48 @@ flowchart TD
 *   `POST /jobs/{job_id}/review/decisions` -> validates `review_sha256`, saves `review_decisions.json`, applies scholarly edits to produce `reviewed_transcript.md`, returns `{"status": "saved", "job_id": str, "decision_count": int, "reviewed_markdown": str}`.
 *   New backend module: `app/services/job_audit.py`.
 *   New frontend component: `frontend/src/components/PassageReviewPanel.tsx` + updates to `DiffViewer.tsx` and `lib/api.ts`.
+
+---
+
+## Phase 32: Scan Quality Warnings, Slice Overlays, Direct Editability & `frontend-v2` Plan (@PM / @Arch — Awaiting HITL Sign-Off)
+
+### 1. Low-Resolution & Sharpness Warning (`scan_quality`)
+*   **Backend (`broadsheet_live.py`, `ocr_processor.py`, `job_audit.py`):**
+    *   Compute `px_per_column = round(image.width / max(1, column_count))` and grayscale Laplacian variance (`cv2.Laplacian(gray, cv2.CV_64F).var()`) on the native image.
+    *   Classify `scan_quality.status`: `"low_resolution"` (`px_per_column < 900`), `"blurry"` (`sharpness < 80`), or `"good"`, with a clear human-readable `warning`.
+    *   Persist `scan_quality` in `transcription_audit` (`ocr_json/page_XXX.json`) and expose in `GET /jobs/{job_id}/audit`.
+*   **Frontend (`DiffViewer.tsx`, `JobCard.tsx`):**
+    *   Display an amber warning banner when `scan_quality.status !== "good"` explaining why dense text may contain hallucinations.
+
+### 2. Compressed Strategy Symbol & Slice Overlay in Frontend v1 (`DiffViewer.tsx`)
+*   **Backend:** Persist `crop_boxes: [[x0, y0, x1, y1], ...]` and `join_warnings` in `transcription_audit` whenever `native_column_crops` runs.
+*   **Frontend:**
+    *   Render a compressed strategy badge (e.g., `NC·7c·14s` or `WP·2c`) with a hover/click breakdown popover showing exact actions taken (layout model, padding/slicing, tile joins, fallback, scan quality).
+    *   Add a **Show Slices** toggle on the **Native 1:1** viewer that renders a scaled SVG overlay of `crop_boxes` directly over the scan.
+
+### 3. Direct Editability & Smarter `Passage Audit`
+*   **Backend (`job_audit.py`, `server.py`):**
+    *   Auto-include `scan_quality` warnings and `broadsheet_tile_join` `review_needed` seams in `GET /jobs/{job_id}/review` so low-res scans never report "0 issues".
+    *   Add `POST /jobs/{job_id}/review/edits` allowing researchers to save direct per-page text corrections into `reviewed_transcript.md` + `review_decisions.json` with audit provenance.
+*   **Frontend (`DiffViewer.tsx`, `PassageReviewPanel.tsx`):**
+    *   Add an **Edit Page** toggle in `Sync Page` so researchers can fix hallucinated passages directly in-browser alongside the Native 1:1 scan.
+
+### 4. `frontend-v2/` Integration Plan
+*   `frontend-v2/` (`2026-07-08`) predates Phases 19–31 (`ErrorBoundary`, `localStorage` sanitization, job cancellation, `Native 1:1`, `PassageReviewPanel`).
+*   **Strategy:** Audit `frontend-v2/src/tokens.css` and components, then unify on a single frontend (porting `frontend-v2`'s visual system onto the hardened `frontend/` hooks/components) so we never maintain two diverging UIs.
+
+---
+
+## Phase 33: Port Skew-Aware Gutter & Clearance Audit + Layout Review Separation (@PM / @Arch — Awaiting HITL Sign-Off)
+
+### Problem Statement (@PM)
+Live `broadsheet_live.py` currently slices straight vertical `x` cuts without running the offline-proven global/local skew consensus, gutter-band tracking, or ink-clearance audit from `~/hermes-first-task/`. In addition, pre-OCR **Layout Review** (skew, gutter clearance, slice geometry) should be distinct from post-OCR **Passage Audit** (transcription disagreements and tile joins).
+
+### Architecture (@Arch)
+1. **Port Offline Geometry & Skew Safeguards (`broadsheet_live.py`):**
+   *   Reuse the multi-window consensus deskew pattern (`verify_herald_deskew.py`) and horizontal-band rule/gutter tracking (`refine_reference_geometry.py`, `verify_herald_gutters.py`).
+   *   Audit each candidate cut against connected-component text ink (`±3px` clearance) before sending crops to Gemini; flag weak or ink-crossing cuts for **Layout Review**.
+   *   Exclude facing-page strips rather than counting them as body columns.
+2. **UI Separation (`DiffViewer.tsx`):**
+   *   Separate **Layout Review** (pre-OCR / slice geometry, skew, clearance, editable cut review) from **Passage Audit** (post-OCR uncertain markers, tile seams, and scholarly decisions).
+3. **Follow-Up:** `frontend-v2/` visual unification once Phase 33 is verified.

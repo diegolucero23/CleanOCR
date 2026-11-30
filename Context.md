@@ -13,11 +13,12 @@
 *   **Infra:** Docker, Docker Compose.
 
 ## Active Status
-*   **Phase:** Phases 30 & 31 — Researcher Auditability, Native 1:1 Scan Viewer & HITL Passage Review.
-*   **Status:** Added native-resolution page image endpoint (`GET /jobs/{id}/pages/{n}/image`), per-page transcription strategy audit (`GET /jobs/{id}/audit`), and HITL passage review (`GET /jobs/{id}/review`, `POST /jobs/{id}/review/decisions`) wired into `DiffViewer.tsx` (`Native 1:1`, `Full-Res`, audit badge, and `PassageReviewPanel.tsx`). All 260 backend pytest tests (+19 subtests), 19 frontend vitest tests, `eslint`, and `vite build` passing cleanly.
-*   **Next:** Commit Phases 30 & 31, verify live in browser, and tag a release.
+*   **Phase:** Phase 32 Complete (awaiting commit) -> Phase 33 Planned (awaiting HITL sign-off).
+*   **Status:** Phase 32 implemented and verified (`assess_scan_quality`, `crop_boxes` slice overlay, structured per-seam `join_warnings`, `POST /jobs/{id}/review/edits`, **Edit Page** mode, compressed strategy symbol `NC·7c·14s`, and automatic post-`stream_timeout` polling in `App.tsx`). All 263 backend pytest tests (+19 subtests), 19 frontend vitest tests, `eslint`, and `vite build` passing cleanly. Incremental pre-release `v0.9.0-beta.1` published on GitHub.
+*   **Next:** Commit Phase 32, then (with Diego's explicit HITL sign-off) execute Phase 33: port offline skew consensus (`verify_herald_deskew.py`), band gutter tracking (`refine_reference_geometry.py`), and ink-clearance audit (`verify_herald_gutters.py`) into `broadsheet_live.py`, separate **Layout Review** from **Passage Audit** in the UI, and unify `frontend-v2/`.
 
 ## Recent Decisions
+*   **2026-11-30:** **Phase 32 — Scan Quality Warnings, Slice Overlays & Direct Editability (@PM / @Arch / @Eng / @Des / @QA):** Added `assess_scan_quality`, `crop_boxes` overlay, `POST /jobs/{id}/review/edits`, and compressed strategy provenance badge. Verified with 263 pytest tests (+19 subtests), 19 vitest tests, 0 lint errors, and clean Vite build.
 *   **2026-11-30:** **Researcher Auditability & HITL Passage Review (@PM / @Arch / @Eng / @Des / @QA):** Implemented `app/services/job_audit.py`, 4 new FastAPI endpoints in `server.py`, and `PassageReviewPanel.tsx` + `Native 1:1` / `Full-Res` viewer in `DiffViewer.tsx`. Verified with 260 pytest tests (+19 subtests), 19 vitest tests, 0 lint errors, and clean Vite build.
 *   **2026-11-30:** **Live Pre-Downscale Broadsheet & 3+ Column Escalation (@PM / @Arch / @Eng / @QA):** Closed the 3-column gap and eliminated pre-slice downscaling in `ocr_processor.py` (`broadsheet_live.py`, `google_vision.py`, `prompts.py`). Verified with strict TDD (`tests/test_broadsheet_live.py`, 4 passed; full suite 257 passed, 19 subtests).
 *   **2026-11-30:** **Broadsheet Seam Workflow (`propose -> inspect -> approve -> export`) (@PM / @Arch / @Eng / @QA):** Built `broadsheet_seam_workflow.py` and `broadsheet_seam_cli.py` with strict TDD, replacing scan-specific fixture scripts with a generic JSON-spec pipeline. Verified on synthetic tests (4/4) + full pytest suite (253 passed, 19 subtests) + real Nauvoo Neighbor 3/4 seam fixture.
